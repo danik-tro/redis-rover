@@ -79,10 +79,14 @@ pub async fn run(args: Cli) -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     if args.probe {
         let mut target = resolve_target(&args)?;
+        let tunnel = target.open_tunnel().await?;
         let client = target.client()?;
         let client = target.resolve_master(client).await?;
         let label = target.label(client.get_connection_info());
         print!("{}", probe::report(&client, &label).await?);
+        if let Some(tunnel) = tunnel {
+            tunnel.close().await;
+        }
         return Ok(());
     }
 
@@ -95,6 +99,9 @@ pub async fn run(args: Cli) -> Result<()> {
     let state = SharedState::default();
 
     let mut target = resolve_target(&args)?;
+    // Before the TUI: `ssh` may prompt on the terminal. Dropped on any
+    // early return, which stops `ssh`.
+    let tunnel = target.open_tunnel().await?;
     let (client, cluster) = target.clients()?;
     let client = target.resolve_master(client).await?;
     let label = target.label(client.get_connection_info());
@@ -138,6 +145,9 @@ pub async fn run(args: Cli) -> Result<()> {
     watcher.start();
     let run_result = app.run(cancellation_token).await;
     watcher.shutdown().await;
+    if let Some(tunnel) = tunnel {
+        tunnel.close().await;
+    }
     run_result?;
 
     Ok(())

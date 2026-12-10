@@ -21,7 +21,7 @@ use crate::{
         conn::{client_at, ClusterClients},
         sentinel::{MasterRoute, SentinelTarget, DEFAULT_PORT},
     },
-    ssh::{SshProfile, SshTarget},
+    ssh::{LocalEnd, SshProfile, SshTarget, Tunnel},
 };
 
 /// Used when neither `--url`, a profile nor `REDIS_URL` names a server.
@@ -297,6 +297,9 @@ pub struct Target {
     /// The SSH host `info`'s address is reached through, if any.
     ssh: Option<SshTarget>,
     pub ssh_source: Source,
+    /// The open tunnel's local end, set by [`Target::open_tunnel`]; `info`
+    /// keeps the server's own address.
+    tunnel: Option<LocalEnd>,
     pub cluster: ClusterMode,
     pub cluster_source: Source,
     pub url_source: Source,
@@ -434,6 +437,7 @@ pub fn resolve(
         sentinel,
         ssh,
         ssh_source,
+        tunnel: None,
         cluster,
         cluster_source,
         url_source,
@@ -887,7 +891,36 @@ impl Target {
             }
             PasswordSource::None | PasswordSource::Url => self.info.clone(),
         };
-        apply_tls_flags(info, &self.tls)
+        let info = apply_tls_flags(info, &self.tls)?;
+        Ok(match &self.tunnel {
+            Some(local) => {
+                let addr = local.addr(info.addr());
+                info.set_addr(addr)
+            }
+            None => info,
+        })
+    }
+
+    /// Start the SSH tunnel of a target that has one, so every connection
+    /// made from then on goes through it. Run before the TUI starts: `ssh`
+    /// may ask for a passphrase or password on the terminal. Keep the
+    /// tunnel until the session ends; dropping it stops `ssh`.
+    ///
+    /// # Errors
+    ///
+    /// `ssh` can't be started, or exits before the forward is up.
+    pub async fn open_tunnel(&mut self) -> Result<Option<Tunnel>> {
+        let Some(ssh) = &self.ssh else {
+            return Ok(None);
+        };
+        let (host, port, tls) = match self.info.addr() {
+            redis::ConnectionAddr::Tcp(host, port) => (host, *port, false),
+            redis::ConnectionAddr::TcpTls { host, port, .. } => (host, *port, true),
+            _ => return Err(eyre!("an SSH tunnel needs a host and port")),
+        };
+        let tunnel = Tunnel::open(ssh, host, port, tls).await?;
+        self.tunnel = Some(tunnel.local().clone());
+        Ok(Some(tunnel))
     }
 
     /// Builds the Redis client, including TLS certificates.

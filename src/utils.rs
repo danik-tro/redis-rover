@@ -71,6 +71,8 @@ pub fn initialize_panic_handler() -> Result<()> {
         .into_hooks();
     eyre_hook.install()?;
     std::panic::set_hook(Box::new(move |panic_info| {
+        // `process::exit` below skips the tunnel's destructor.
+        crate::ssh::kill_all();
         if let Err(r) = crate::tui::restore() {
             error!("Unable to exit Terminal: {r:?}");
         }
