@@ -33,6 +33,11 @@ pub use cli::Cli;
 pub use redis_client::escape::printable_lines;
 pub use target::TargetError;
 
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+
 use color_eyre::eyre::Result;
 use redis_client::{
     conn::{reports_cluster, ClusterClients, Conn, Connector},
@@ -79,6 +84,7 @@ pub async fn run(args: Cli) -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     if args.probe {
         let mut target = resolve_target(&args)?;
+        let _signals = guard_tunnel(&target, || false)?;
         let tunnel = target.open_tunnel().await?;
         let client = target.client()?;
         let client = target.resolve_master(client).await?;
@@ -99,6 +105,9 @@ pub async fn run(args: Cli) -> Result<()> {
     let state = SharedState::default();
 
     let mut target = resolve_target(&args)?;
+    // Set once the TUI runs: from then on a stop signal quits it cleanly.
+    let tui_running = Arc::new(AtomicBool::new(false));
+    let signals = guard_tunnel(&target, quit_tui(tx.clone(), tui_running.clone()))?;
     // Before the TUI: `ssh` may prompt on the terminal. Dropped on any
     // early return, which stops `ssh`.
     let tunnel = target.open_tunnel().await?;
@@ -149,14 +158,48 @@ pub async fn run(args: Cli) -> Result<()> {
     }
 
     watcher.start();
+    tui_running.store(true, Ordering::Relaxed);
     let run_result = app.run(cancellation_token).await;
     watcher.shutdown().await;
     if let Some(tunnel) = tunnel {
         tunnel.close().await;
     }
+    if let Some(signals) = signals {
+        signals.abort();
+    }
     run_result?;
 
     Ok(())
+}
+
+/// For a target with an SSH tunnel, stop `ssh` on a stop signal (see
+/// `ssh::stop_on_signals`); `quit` starts a clean quit if it can.
+fn guard_tunnel(
+    target: &target::Target,
+    quit: impl Fn() -> bool + Send + 'static,
+) -> Result<Option<tokio::task::JoinHandle<()>>> {
+    if !target.has_ssh() {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    return Ok(Some(ssh::stop_on_signals(quit)?));
+    #[cfg(not(unix))]
+    {
+        let _ = quit;
+        Ok(None)
+    }
+}
+
+/// Quits the TUI once `running`; before that there is nothing to quit
+/// cleanly.
+fn quit_tui(tx: mpsc::Sender<action::Action>, running: Arc<AtomicBool>) -> impl Fn() -> bool {
+    move || {
+        let running = running.load(Ordering::Relaxed);
+        if running {
+            action::try_send_action(&tx, action::Action::Quit);
+        }
+        running
+    }
 }
 
 /// The session's first connection and how to open the others.

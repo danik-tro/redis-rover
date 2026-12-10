@@ -901,6 +901,12 @@ impl Target {
         })
     }
 
+    /// Whether the target is reached through an SSH tunnel.
+    #[must_use]
+    pub fn has_ssh(&self) -> bool {
+        self.ssh.is_some()
+    }
+
     /// Start the SSH tunnel of a target that has one, so every connection
     /// made from then on goes through it. Run before the TUI starts: `ssh`
     /// may ask for a passphrase or password on the terminal. Keep the
