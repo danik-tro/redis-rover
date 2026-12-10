@@ -93,6 +93,21 @@ pub struct Cli {
     )]
     pub no_restore: bool,
 
+    #[arg(
+        long,
+        value_name = "[USER@]HOST[:PORT]",
+        help = "Reach Redis through an SSH tunnel to this host (runs the system `ssh`). The URL is the server's address as seen from that host"
+    )]
+    pub ssh: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "PATH",
+        value_hint = ValueHint::FilePath,
+        help = "Identity file for --ssh or the profile's ssh tunnel"
+    )]
+    pub ssh_identity: Option<PathBuf>,
+
     #[command(flatten)]
     pub tls: TlsArgs,
 }
@@ -237,8 +252,13 @@ impl TypedValueParser for RedisUrlParser {
 /// Built from the parsed address (never the raw `--url`), so credentials
 /// embedded in the URL are never shown.
 pub fn connection_label(info: &ConnectionInfo) -> String {
+    addr_label(info.addr())
+}
+
+/// [`connection_label`] of an address alone.
+pub fn addr_label(addr: &ConnectionAddr) -> String {
     let mut suffix = "";
-    let addr = match info.addr() {
+    let addr = match addr {
         ConnectionAddr::Tcp(host, port) => format!("redis://{host}:{port}"),
         ConnectionAddr::TcpTls {
             host,

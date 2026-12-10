@@ -20,6 +20,7 @@ mod probe;
 mod pubsub_notify;
 mod redis_client;
 mod session;
+mod ssh;
 mod state;
 mod target;
 mod theme;
