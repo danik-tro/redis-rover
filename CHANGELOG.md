@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - Unreleased
+
+### Added
+
+- SSH tunnels: a profile's `ssh` block or `--ssh` opens a tunnel through the
+  system `ssh` before connecting (single-node targets).
+
 ## [0.1.1] - 2026-12-10
 
 ### Changed
@@ -294,5 +301,6 @@ First public release. Requires Rust 1.97 or newer.
 - A release runs only if its tag matches `Cargo.toml` and the compatibility suite passes.
   It stays a draft until every archive is uploaded and the crate is published.
 
+[0.2.0]: https://github.com/danik-tro/redis-rover/compare/v0.1.1...HEAD
 [0.1.1]: https://github.com/danik-tro/redis-rover/releases/tag/v0.1.1
 [0.1.0]: https://github.com/danik-tro/redis-rover/releases/tag/v0.1.0
