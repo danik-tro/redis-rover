@@ -21,6 +21,7 @@ use crate::{
         conn::{client_at, ClusterClients},
         sentinel::{MasterRoute, SentinelTarget, DEFAULT_PORT},
     },
+    ssh::{SshProfile, SshTarget},
 };
 
 /// Used when neither `--url`, a profile nor `REDIS_URL` names a server.
@@ -46,6 +47,9 @@ pub struct Profile {
     pub cluster: Option<bool>,
     /// Connect through Sentinel instead of `url`.
     pub sentinel: Option<SentinelProfile>,
+    /// Reach `url` through an SSH tunnel; `url` is the address as seen from
+    /// the SSH host.
+    pub ssh: Option<SshProfile>,
 }
 
 /// `sentinel: { hosts, master, password }` of a profile. Its `Debug` never
@@ -205,6 +209,8 @@ pub enum Source {
     UrlOverridesProfile(String),
     /// The environment's default (read-only).
     Environment,
+    /// Set by the SSH tunnel: one server, of unknown environment.
+    Ssh,
 }
 
 impl fmt::Display for Source {
@@ -220,6 +226,7 @@ impl fmt::Display for Source {
                 write!(f, "inferred from the --url host, not profile {name}")
             }
             Self::Environment => write!(f, "environment default"),
+            Self::Ssh => write!(f, "ssh tunnel"),
         }
     }
 }
@@ -287,6 +294,9 @@ pub struct Target {
     /// credentials and DB, and its address is only a placeholder until
     /// [`Target::resolve_master`].
     sentinel: Option<SentinelTarget>,
+    /// The SSH host `info`'s address is reached through, if any.
+    ssh: Option<SshTarget>,
+    pub ssh_source: Source,
     pub cluster: ClusterMode,
     pub cluster_source: Source,
     pub url_source: Source,
@@ -307,7 +317,8 @@ pub struct Target {
 ///
 /// Order: `--url` > profile `url` > `REDIS_URL` > [`DEFAULT_URL`]; `--db` >
 /// profile `db` > the URL's path; each `--tls-*` flag > profile `tls`;
-/// `--token` > profile `password_command` > the URL's password.
+/// `--token` > profile `password_command` > the URL's password; `--ssh` >
+/// profile `ssh`, and `--ssh-identity` > its `identity_file`.
 ///
 /// # Errors
 ///
@@ -380,34 +391,31 @@ pub fn resolve(
     let url_replaced =
         cli.url.is_some() && profile.is_some_and(|p| p.url.is_some() || p.sentinel.is_some());
     let override_source = || Source::UrlOverridesProfile(name.unwrap_or_default().to_owned());
-    let inferred = infer_environment(&info, &seeds, sentinel.as_ref());
 
-    // A replaced URL is another server: the profile's `cluster` says nothing
-    // about it.
+    // A replaced URL is another server: the profile's `cluster` and `ssh`
+    // say nothing about it.
     let profile_cluster = profile.and_then(|p| p.cluster).filter(|_| !url_replaced);
-    let (cluster, cluster_source) = match (seeds.is_empty(), profile_cluster) {
-        (_, Some(true)) if sentinel.is_some() => {
-            return Err(TargetError::Config(
-                "a Sentinel target can't also be a cluster".to_owned(),
-            ));
-        }
-        _ if sentinel.is_some() => (ClusterMode::Off, Source::Url),
-        (false, _) => (ClusterMode::On, Source::Url),
-        (true, Some(true)) => (ClusterMode::On, profile_source()),
-        (true, Some(false)) => (ClusterMode::Off, profile_source()),
-        (true, None) => (ClusterMode::Auto, Source::Default),
-    };
-    if cluster == ClusterMode::On && info.redis_settings().db() != 0 {
-        return Err(TargetError::Config(
-            "Redis Cluster only has DB 0".to_owned(),
-        ));
+    let (ssh, ssh_source) = ssh_choice(cli, profile, url_replaced, &profile_source)?;
+    if ssh.is_some() {
+        check_ssh_target(&info, &seeds, sentinel.as_ref(), profile_cluster, &tls)?;
     }
+    let (inferred, inferred_source) =
+        infer_environment(&info, &seeds, sentinel.as_ref(), ssh.is_some());
+
+    let (cluster, cluster_source) = cluster_choice(
+        &info,
+        !seeds.is_empty(),
+        profile_cluster,
+        sentinel.is_some(),
+        ssh.is_some(),
+        &profile_source,
+    )?;
     let (environment, env_source) = match profile.and_then(|p| p.environment) {
         Some(env) if url_replaced && inferred.strictness() > env.strictness() => {
             (inferred, override_source())
         }
         Some(env) => (env, profile_source()),
-        None => (inferred, Source::Inferred),
+        None => (inferred, inferred_source),
     };
     let profile_read_only = profile
         .and_then(|p| p.read_only)
@@ -424,6 +432,8 @@ pub fn resolve(
         info,
         seeds,
         sentinel,
+        ssh,
+        ssh_source,
         cluster,
         cluster_source,
         url_source,
@@ -432,6 +442,101 @@ pub fn resolve(
         tls_source,
         password,
     })
+}
+
+/// Whether to use the cluster client, and why.
+fn cluster_choice(
+    info: &ConnectionInfo,
+    has_seeds: bool,
+    profile_cluster: Option<bool>,
+    sentinel: bool,
+    ssh: bool,
+    profile_source: &dyn Fn() -> Source,
+) -> Result<(ClusterMode, Source), TargetError> {
+    let (cluster, source) = match (has_seeds, profile_cluster) {
+        _ if ssh => (ClusterMode::Off, Source::Ssh),
+        (_, Some(true)) if sentinel => {
+            return Err(TargetError::Config(
+                "a Sentinel target can't also be a cluster".to_owned(),
+            ));
+        }
+        _ if sentinel => (ClusterMode::Off, Source::Url),
+        (true, _) => (ClusterMode::On, Source::Url),
+        (false, Some(true)) => (ClusterMode::On, profile_source()),
+        (false, Some(false)) => (ClusterMode::Off, profile_source()),
+        (false, None) => (ClusterMode::Auto, Source::Default),
+    };
+    if cluster == ClusterMode::On && info.redis_settings().db() != 0 {
+        return Err(TargetError::Config(
+            "Redis Cluster only has DB 0".to_owned(),
+        ));
+    }
+    Ok((cluster, source))
+}
+
+/// The SSH host to tunnel through and where that came from. A profile's
+/// `ssh` doesn't apply when `--url` replaced its server.
+fn ssh_choice(
+    cli: &Cli,
+    profile: Option<&Profile>,
+    url_replaced: bool,
+    profile_source: &dyn Fn() -> Source,
+) -> Result<(Option<SshTarget>, Source), TargetError> {
+    let invalid = |detail: String| TargetError::Config(detail);
+    let (ssh, source) = if let Some(flag) = cli.ssh.as_deref() {
+        let ssh = SshTarget::parse_flag(flag).map_err(|e| invalid(format!("--ssh: {e}")))?;
+        (Some(ssh), Source::Flag("--ssh"))
+    } else if let Some(profile) = profile
+        .and_then(|p| p.ssh.as_ref())
+        .filter(|_| !url_replaced)
+    {
+        let ssh = SshTarget::from_profile(profile).map_err(|e| invalid(format!("ssh: {e}")))?;
+        (Some(ssh), profile_source())
+    } else {
+        (None, Source::Default)
+    };
+    let Some(mut ssh) = ssh else {
+        if cli.ssh_identity.is_some() {
+            return Err(invalid(
+                "--ssh-identity needs --ssh or a profile with `ssh`".to_owned(),
+            ));
+        }
+        return Ok((None, source));
+    };
+    if let Some(identity) = &cli.ssh_identity {
+        ssh.identity_file = Some(identity.clone());
+    }
+    ssh.identity_file = ssh.identity_file.as_deref().map(expand_home);
+    Ok((Some(ssh), source))
+}
+
+/// An SSH tunnel reaches one server over TCP: no cluster, no Sentinel, no
+/// unix socket. TLS through it can't check the server's name (the client
+/// talks to the tunnel's local end), so it needs `insecure`.
+fn check_ssh_target(
+    info: &ConnectionInfo,
+    seeds: &[redis::ConnectionAddr],
+    sentinel: Option<&SentinelTarget>,
+    profile_cluster: Option<bool>,
+    tls: &TlsArgs,
+) -> Result<(), TargetError> {
+    let refuse = |detail: &str| Err(TargetError::Config(detail.to_owned()));
+    if sentinel.is_some() {
+        return refuse("an SSH tunnel reaches one server: a Sentinel target can't use `ssh`");
+    }
+    if !seeds.is_empty() || profile_cluster == Some(true) {
+        return refuse("an SSH tunnel reaches one server: a cluster target can't use `ssh`");
+    }
+    match info.addr() {
+        redis::ConnectionAddr::Unix(_) => {
+            refuse("an SSH tunnel needs a host and port, not a unix socket")
+        }
+        redis::ConnectionAddr::TcpTls { insecure, .. } if !insecure && !tls.insecure => refuse(
+            "rediss:// through an SSH tunnel needs `insecure` (--insecure or tls.insecure): \
+             the certificate names the server, not the tunnel's local end",
+        ),
+        _ => Ok(()),
+    }
 }
 
 /// The profile's `sentinel`, refused next to a `url`.
@@ -482,17 +587,21 @@ fn parse_target_url(
     })
 }
 
-/// The environment the addresses of a target imply.
+/// The environment the addresses of a target imply. Behind an SSH tunnel
+/// they say nothing (loopback is the SSH host's): `Unknown`.
 fn infer_environment(
     info: &ConnectionInfo,
     seeds: &[redis::ConnectionAddr],
     sentinel: Option<&SentinelTarget>,
-) -> Environment {
-    match sentinel {
+    ssh: bool,
+) -> (Environment, Source) {
+    let env = match sentinel {
+        _ if ssh => return (Environment::Unknown, Source::Ssh),
         Some(sentinel) => Environment::infer_all(&sentinel.hosts),
         None if seeds.is_empty() => Environment::infer(info.addr()),
         None => Environment::infer_all(seeds),
-    }
+    };
+    (env, Source::Inferred)
 }
 
 /// Where the TLS settings came from.
@@ -915,6 +1024,9 @@ impl Target {
             return format!("profile:{name}");
         }
         let db = self.info.redis_settings().db();
+        if let Some(ssh) = &self.ssh {
+            return format!("ssh:{}/{}/{db}", ssh.host, session_addr(self.info.addr()));
+        }
         if let Some(sentinel) = &self.sentinel {
             let hosts: Vec<String> = sentinel.hosts.iter().map(session_addr).collect();
             return format!("sentinel:{}@{}/{db}", sentinel.master, hosts.join(","));
@@ -935,6 +1047,16 @@ impl Target {
     /// What the footer and `--probe` call this target (no credentials).
     #[must_use]
     pub fn label(&self, info: &ConnectionInfo) -> String {
+        if let Some(ssh) = &self.ssh {
+            // `info` is the tunnel's local end; name the server behind it.
+            let remote =
+                apply_tls_flags(self.info.clone(), &self.tls).unwrap_or_else(|_| self.info.clone());
+            return format!(
+                "ssh {} → {}",
+                ssh.host,
+                crate::cli::connection_label(&remote)
+            );
+        }
         if let Some(sentinel) = &self.sentinel {
             return sentinel.label(info.addr());
         }
@@ -968,6 +1090,9 @@ impl Target {
                 .map_or_else(|| self.label(&info), SentinelTarget::url),
             Some(self.url_source.to_string()),
         ));
+        if let Some(ssh) = &self.ssh {
+            rows.push(("ssh", ssh.to_string(), Some(self.ssh_source.to_string())));
+        }
         // `Auto` is only known after connecting; see `--probe`.
         match self.cluster {
             ClusterMode::Auto => {}
@@ -1231,6 +1356,134 @@ mod tests {
         target.tighten_for(&ConnectionAddr::Tcp("10.0.1.7".into(), 6379));
         assert_eq!(target.environment, super::Environment::Unknown);
         assert!(target.read_only);
+    }
+
+    fn ssh_profiles() -> HashMap<String, Profile> {
+        let ssh = crate::ssh::SshProfile {
+            host: "bastion".into(),
+            user: Some("deploy".into()),
+            port: Some(2222),
+            identity_file: Some("~/.ssh/id_test".into()),
+            jump: Some("gw".into()),
+            options: vec!["ServerAliveInterval=15".into()],
+        };
+        let profile = |url: &str| Profile {
+            url: Some(url.into()),
+            ssh: Some(ssh.clone()),
+            ..Profile::default()
+        };
+        HashMap::from([
+            ("tunnel".to_owned(), profile("redis://127.0.0.1:6379/2")),
+            (
+                "tunnel-prod".to_owned(),
+                Profile {
+                    environment: Some(super::Environment::Prod),
+                    ..profile("redis://10.0.3.7:6379")
+                },
+            ),
+            (
+                "tunnel-cluster".to_owned(),
+                Profile {
+                    cluster: Some(true),
+                    ..profile("redis://10.0.3.7:6379")
+                },
+            ),
+            ("tunnel-tls".to_owned(), profile("rediss://10.0.3.7:6380")),
+        ])
+    }
+
+    #[test]
+    fn an_ssh_target_starts_unknown_and_read_only_on_one_node() {
+        let target = resolve(&cli(&["tunnel"]), &ssh_profiles(), None).unwrap();
+        // The URL names loopback, but loopback *on the bastion*.
+        assert_eq!(target.environment, super::Environment::Unknown);
+        assert_eq!(target.env_source, Source::Ssh);
+        assert!(target.read_only);
+        assert_eq!(target.cluster, super::ClusterMode::Off);
+        assert_eq!(target.ssh_source, Source::Profile("tunnel".into()));
+        let ssh = target.ssh.as_ref().unwrap();
+        assert!(!ssh.identity_file.as_ref().unwrap().starts_with("~"));
+        let report = target.report().unwrap();
+        let row = |name: &str| {
+            report
+                .lines()
+                .find(|line| line.starts_with(name))
+                .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            row("ssh "),
+            "ssh deploy@bastion:2222 via gw (profile tunnel)"
+        );
+        assert_eq!(
+            row("target "),
+            "target ssh bastion → redis://127.0.0.1:6379 (profile tunnel)"
+        );
+        assert_eq!(row("environment "), "environment unknown (ssh tunnel)");
+
+        let target = resolve(&cli(&["tunnel-prod"]), &ssh_profiles(), None).unwrap();
+        assert_eq!(target.environment, super::Environment::Prod);
+    }
+
+    #[test]
+    fn the_ssh_flag_beats_the_profile_and_url_replacement_drops_it() {
+        let profiles = ssh_profiles();
+        let target = resolve(
+            &cli(&["tunnel", "--ssh", "ops@other:22", "--ssh-identity", "/k"]),
+            &profiles,
+            None,
+        )
+        .unwrap();
+        let ssh = target.ssh.as_ref().unwrap();
+        assert_eq!(ssh.to_string(), "ops@other:22");
+        assert_eq!(
+            ssh.identity_file.as_deref(),
+            Some(std::path::Path::new("/k"))
+        );
+        assert_eq!(target.ssh_source, Source::Flag("--ssh"));
+
+        // `--url` names another server: the profile's tunnel isn't for it.
+        let target = resolve(
+            &cli(&["tunnel", "--url", "redis://127.0.0.1:7000"]),
+            &profiles,
+            None,
+        )
+        .unwrap();
+        assert!(target.ssh.is_none());
+        assert_eq!(target.environment, super::Environment::Local);
+
+        let target = resolve(
+            &cli(&["--ssh", "bastion", "--url", "redis://127.0.0.1:6379"]),
+            &HashMap::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(target.session_key(), "ssh:bastion/127.0.0.1:6379/0");
+        assert!(target.read_only);
+    }
+
+    #[test]
+    fn ssh_refuses_what_one_tunnel_cant_reach() {
+        let profiles = ssh_profiles();
+        let cases: &[&[&str]] = &[
+            &["tunnel-cluster"],
+            &["tunnel-tls"],
+            &["--ssh", "b", "--url", "redis-cluster://h1:7000,h2:7001"],
+            &["--ssh", "b", "--url", "redis+sentinel://h1/m"],
+            &["--ssh", "b", "--url", "unix:///tmp/redis.sock"],
+            &["--ssh=-oProxyCommand=x"],
+            &["--ssh-identity", "/k"],
+        ];
+        for args in cases {
+            let result = resolve(&cli(args), &profiles, None);
+            assert!(
+                matches!(result, Err(TargetError::Config(_))),
+                "{args:?}: {result:?}"
+            );
+        }
+        // TLS through the tunnel works once the name check is off.
+        let target = resolve(&cli(&["tunnel-tls", "--insecure"]), &profiles, None).unwrap();
+        assert!(target.ssh.is_some());
     }
 
     fn profiles() -> HashMap<String, Profile> {

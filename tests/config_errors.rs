@@ -17,10 +17,14 @@ fn scratch_dir(name: &str) -> PathBuf {
 
 /// Start the TUI (no `--print-target`) with `config` as the user's config.
 fn start_with(name: &str, config: &str) -> Output {
+    start_with_args(name, config, &["-u", "redis://127.0.0.1:1"])
+}
+
+fn start_with_args(name: &str, config: &str, args: &[&str]) -> Output {
     let dir = scratch_dir(name);
     std::fs::write(dir.join("config.json5"), config).unwrap();
     Command::new(env!("CARGO_BIN_EXE_rrover"))
-        .args(["-u", "redis://127.0.0.1:1"])
+        .args(args)
         .env("REDIS_ROVER_CONFIG", &dir)
         .env("REDIS_ROVER_DATA", &dir)
         .env_remove("REDIS_URL")
@@ -67,4 +71,35 @@ fn unknown_command_is_a_config_error() {
 fn malformed_file_is_a_config_error() {
     let out = start_with("syntax", "{ keybindings: { ");
     assert_config_error(&out, "config.json5");
+}
+
+#[test]
+fn an_unknown_ssh_field_is_a_config_error() {
+    let out = start_with(
+        "ssh-field",
+        r#"{ profiles: { t: { url: "redis://h", ssh: { host: "b", hots: "x" } } } }"#,
+    );
+    assert_config_error(&out, "hots");
+}
+
+/// Refused before any `ssh` runs or socket opens.
+#[test]
+fn what_one_ssh_tunnel_cant_reach_is_a_config_error() {
+    let cases: [(&str, &str, &[&str]); 3] = [
+        (
+            "ssh-cluster",
+            r#"{ profiles: { t: { url: "redis://h", cluster: true, ssh: { host: "b" } } } }"#,
+            &["t"],
+        ),
+        (
+            "ssh-sentinel",
+            "{}",
+            &["--ssh", "b", "-u", "redis+sentinel://h1/mymaster"],
+        ),
+        ("ssh-tls", "{}", &["--ssh", "b", "-u", "rediss://h:6380"]),
+    ];
+    for (name, config, args) in cases {
+        let out = start_with_args(name, config, args);
+        assert_config_error(&out, "SSH tunnel");
+    }
 }
