@@ -19,6 +19,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - A lost tunnel restarts on its own, with backoff and a toast. `ssh` stops when rrover
   exits, also on `SIGTERM`, `SIGHUP` or `SIGINT` (a clean quit), and on Linux even
   on `SIGKILL`.
+- `ConnectTimeout` and `ServerAliveInterval` defaults for the tunnel apply only where
+  the user's `ssh` config doesn't set them.
+- When the SSH host can't reach the server, the connection error quotes `ssh`'s reason.
 - The footer reads `ssh bastion → redis://host:port`; `--print-target` has an `ssh`
   row.
 

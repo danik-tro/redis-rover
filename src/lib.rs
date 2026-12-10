@@ -86,13 +86,21 @@ pub async fn run(args: Cli) -> Result<()> {
         let mut target = resolve_target(&args)?;
         let _signals = guard_tunnel(&target, || false)?;
         let tunnel = target.open_tunnel().await?;
-        let client = target.client()?;
-        let client = target.resolve_master(client).await?;
-        let label = target.label(client.get_connection_info());
-        print!("{}", probe::report(&client, &label).await?);
+        let report = async {
+            let client = target.client()?;
+            let client = target.resolve_master(client).await?;
+            let label = target.label(client.get_connection_info());
+            probe::report(&client, &label).await
+        }
+        .await;
+        let report = match (report, &tunnel) {
+            (Err(e), Some(tunnel)) => Err(tunnel.explain(e).await),
+            (report, _) => report,
+        };
         if let Some(tunnel) = tunnel {
             tunnel.close().await;
         }
+        print!("{}", report?);
         return Ok(());
     }
 
@@ -121,9 +129,16 @@ pub async fn run(args: Cli) -> Result<()> {
     let client = target.resolve_master(client).await?;
     let label = target.label(client.get_connection_info());
     *state.db.lock() = client.get_connection_info().redis_settings().db();
-    let session = open_session(&target, &client, cluster)
-        .await
-        .map_err(|e| color_eyre::eyre::eyre!(e))?;
+    let session = match open_session(&target, &client, cluster).await {
+        Ok(session) => session,
+        Err(e) => {
+            let e = color_eyre::eyre::eyre!(e);
+            return Err(match &tunnel {
+                Some(tunnel) => tunnel.explain(e).await,
+                None => e,
+            });
+        }
+    };
     if let Some(warning) = session.warning {
         action::try_send_action(&tx, action::Action::Notice(warning));
     }
@@ -173,7 +188,9 @@ pub async fn run(args: Cli) -> Result<()> {
 }
 
 /// For a target with an SSH tunnel, stop `ssh` on a stop signal (see
-/// `ssh::stop_on_signals`); `quit` starts a clean quit if it can.
+/// `ssh::stop_on_signals`); `quit` starts a clean quit if it can. Nothing
+/// on Windows, which has none of these signals.
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
 fn guard_tunnel(
     target: &target::Target,
     quit: impl Fn() -> bool + Send + 'static,

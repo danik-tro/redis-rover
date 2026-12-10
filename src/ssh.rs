@@ -4,14 +4,9 @@
 //! It runs the system `ssh` (`ssh -N -L …`), so the user's `~/.ssh/config`,
 //! agent, jump hosts and `known_hosts` apply, and no SSH stack is built in.
 
-use std::{
-    ffi::OsString,
-    fmt,
-    path::{Path, PathBuf},
-    process::Stdio,
-    sync::Arc,
-    time::Duration,
-};
+#[cfg(unix)]
+use std::path::Path;
+use std::{ffi::OsString, fmt, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 
 use color_eyre::eyre::{eyre, Result};
 use parking_lot::Mutex;
@@ -196,12 +191,88 @@ impl LocalEnd {
     }
 }
 
+/// Defaults rrover wants for a tunnel, as `(ssh -G key, ssh's own default,
+/// option)`. `-o` beats `~/.ssh/config`, so one is passed only where `ssh -G`
+/// shows that nothing set the key: the user's config keeps its say.
+///
+/// `LogLevel` is left alone: below `INFO`, `ssh` doesn't say why the SSH
+/// host couldn't reach the server ([`Tunnel::explain`]).
+const SOFT_DEFAULTS: [(&str, &str, &str); 2] = [
+    // Fail fast on an unreachable host instead of the TCP timeout.
+    ("connecttimeout", "none", "ConnectTimeout=10"),
+    // Notice a dead link, so the tunnel is restarted.
+    ("serveraliveinterval", "0", "ServerAliveInterval=15"),
+];
+
+/// How long `ssh -G` (which only reads config files) may take.
+const CONFIG_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The [`SOFT_DEFAULTS`] the user's `ssh` config leaves unset for `ssh`. All
+/// of them if `ssh -G` can't tell (an old `ssh`, an error).
+async fn soft_defaults(ssh: &SshTarget) -> Vec<&'static str> {
+    let all = || SOFT_DEFAULTS.iter().map(|(_, _, option)| *option).collect();
+    let mut args: Vec<OsString> = vec!["-G".into()];
+    args.extend(user_args(ssh));
+    args.push("--".into());
+    args.push(ssh.destination().into());
+    let output = Command::new("ssh")
+        .args(&args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let output = match tokio::time::timeout(CONFIG_TIMEOUT, output).await {
+        Ok(Ok(output)) if output.status.success() => output,
+        _ => return all(),
+    };
+    let config = String::from_utf8_lossy(&output.stdout);
+    let value = |key: &str| {
+        config.lines().find_map(|line| {
+            let (k, v) = line.split_once(' ')?;
+            k.eq_ignore_ascii_case(key).then(|| v.trim())
+        })
+    };
+    SOFT_DEFAULTS
+        .iter()
+        .filter(|(key, unset, _)| value(key).is_none_or(|v| v.eq_ignore_ascii_case(unset)))
+        .map(|(_, _, option)| *option)
+        .collect()
+}
+
+/// What the user chose: their `-o` options, port, jump host and identity.
+fn user_args(ssh: &SshTarget) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::new();
+    for option in &ssh.options {
+        args.push("-o".into());
+        args.push(option.trim().into());
+    }
+    if let Some(port) = ssh.port {
+        args.push("-p".into());
+        args.push(port.to_string().into());
+    }
+    if let Some(jump) = &ssh.jump {
+        args.push("-J".into());
+        args.push(jump.into());
+    }
+    if let Some(identity) = &ssh.identity_file {
+        args.push("-i".into());
+        args.push(identity.as_os_str().to_owned());
+    }
+    args
+}
+
 /// The `ssh` arguments for a tunnel from `local` to `host:port` as seen
 /// from the SSH host. The options that make the tunnel work come first, as
-/// `ssh` keeps the first value of each; the user's options can override
-/// the rest.
+/// `ssh` keeps the first value of each; then the user's; then `soft`, from
+/// [`soft_defaults`].
 #[must_use]
-pub fn ssh_args(ssh: &SshTarget, local: &LocalEnd, host: &str, port: u16) -> Vec<OsString> {
+pub fn ssh_args(
+    ssh: &SshTarget,
+    local: &LocalEnd,
+    host: &str,
+    port: u16,
+    soft: &[&str],
+) -> Vec<OsString> {
     let host = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]")
     } else {
@@ -232,30 +303,11 @@ pub fn ssh_args(ssh: &SshTarget, local: &LocalEnd, host: &str, port: u16) -> Vec
         push("-o");
         push(option);
     }
-    for option in &ssh.options {
-        push("-o");
-        push(option.trim());
-    }
-    for option in [
-        "ConnectTimeout=10",
-        "ServerAliveInterval=15",
-        "ServerAliveCountMax=3",
-        "LogLevel=ERROR",
-    ] {
-        push("-o");
-        push(option);
-    }
-    if let Some(port) = ssh.port {
-        push("-p");
-        push(&port.to_string());
-    }
-    if let Some(jump) = &ssh.jump {
-        push("-J");
-        push(jump);
-    }
-    if let Some(identity) = &ssh.identity_file {
-        args.push("-i".into());
-        args.push(identity.as_os_str().to_owned());
+    // The user's options go before `soft`, so theirs win.
+    args.extend(user_args(ssh));
+    for option in soft {
+        args.push("-o".into());
+        args.push((*option).into());
     }
     args.push("-L".into());
     args.push(forward);
@@ -264,13 +316,21 @@ pub fn ssh_args(ssh: &SshTarget, local: &LocalEnd, host: &str, port: u16) -> Vec
     args
 }
 
-/// The pids of the running `ssh` children, for the panic hook, which ends
-/// the process without running destructors.
+/// The pids of the running `ssh` children, for the panic hook and a forced
+/// exit, which end the process without running destructors.
 static CHILDREN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
-/// Stop every tunnel's `ssh`. For the panic hook only; a tunnel stops its
-/// own when dropped.
+/// The tunnels' private directories, for the same reason.
+#[cfg(unix)]
+static DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Stop every tunnel's `ssh` and remove its directory. For the panic hook
+/// and a forced exit only; a tunnel cleans up after itself when dropped.
 pub fn kill_all() {
+    #[cfg(unix)]
+    for dir in std::mem::take(&mut *DIRS.lock()) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
     let pids = std::mem::take(&mut *CHILDREN.lock());
     #[cfg(unix)]
     for pid in pids {
@@ -317,6 +377,7 @@ impl PrivateDir {
             sweep_stale_dirs(parent);
         }
         std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+        DIRS.lock().push(path.clone());
         Ok(Self(path))
     }
 }
@@ -345,11 +406,24 @@ fn sweep_stale_dirs(parent: &Path) {
         let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
             continue;
         };
-        if !meta.is_dir() || meta.uid() != uid || is_running(pid) {
+        if !meta.is_dir() || meta.uid() != uid || is_running(pid) || in_use(&entry.path(), &meta) {
             continue;
         }
         let _ = std::fs::remove_dir_all(entry.path());
     }
+}
+
+/// Whether a tunnel directory may still serve a session whose pid this
+/// process can't see (another PID namespace sharing `/tmp`): its socket
+/// answers, or it changed more recently than a tunnel takes to come up.
+#[cfg(unix)]
+fn in_use(dir: &Path, meta: &std::fs::Metadata) -> bool {
+    let recent = meta
+        .modified()
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .is_none_or(|age| age < READY_TIMEOUT);
+    recent || std::os::unix::net::UnixStream::connect(dir.join(SOCKET)).is_ok()
 }
 
 /// Whether a process `pid` exists (it may belong to another user).
@@ -366,6 +440,7 @@ fn is_running(pid: libc::pid_t) -> bool {
 #[cfg(unix)]
 impl Drop for PrivateDir {
     fn drop(&mut self) {
+        DIRS.lock().retain(|dir| *dir != self.0);
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -395,6 +470,8 @@ impl TunnelEvent {
 }
 
 type Listener = Arc<Mutex<Option<Box<dyn Fn(TunnelEvent) + Send + Sync>>>>;
+/// `ssh`'s last stderr lines, shared by each `ssh` a tunnel runs.
+type Lines = Arc<Mutex<Vec<String>>>;
 
 /// How long a restarted `ssh` may take; it can't prompt, so no human waits.
 const RESTART_READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -406,6 +483,8 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 pub struct Tunnel {
     /// Where the client connects.
     local: LocalEnd,
+    /// The running `ssh`'s last stderr lines.
+    stderr: Lines,
     listener: Listener,
     cancel: CancellationToken,
     supervisor: Option<JoinHandle<()>>,
@@ -455,9 +534,11 @@ impl Tunnel {
             let local = LocalEnd::Tcp(free_port()?);
             (local.clone(), local, None)
         };
-        let args = ssh_args(ssh, &forward, host, port);
+        let soft = soft_defaults(ssh).await;
+        let args = ssh_args(ssh, &forward, host, port, &soft);
         log::info!("Opening an ssh tunnel through {ssh} to {host}:{port}");
-        let mut first = Proc::spawn(&args)?;
+        let stderr: Lines = Arc::default();
+        let mut first = Proc::spawn(&args, &stderr)?;
         let ready = first.wait_ready(&forward, READY_TIMEOUT).await;
         if let Err(e) = ready {
             cancel.cancel();
@@ -471,6 +552,7 @@ impl Tunnel {
         let listener: Listener = Arc::new(Mutex::new(None));
         let supervisor = tokio::spawn(supervise(
             first,
+            stderr.clone(),
             restart_args,
             forward,
             listener.clone(),
@@ -478,6 +560,7 @@ impl Tunnel {
         ));
         Ok(Self {
             local,
+            stderr,
             listener,
             cancel,
             supervisor: Some(supervisor),
@@ -491,6 +574,29 @@ impl Tunnel {
     #[must_use]
     pub fn local(&self) -> &LocalEnd {
         &self.local
+    }
+
+    /// `error`, from connecting through the tunnel, with why `ssh` says the
+    /// SSH host couldn't reach the server (wrong address, nothing
+    /// listening), if it said so. The ready tunnel can't tell: `ssh` opens
+    /// the server's side only per connection.
+    pub async fn explain(&self, error: color_eyre::eyre::Report) -> color_eyre::eyre::Report {
+        // Let the reader catch `ssh`'s line about this connection.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let refused = self
+            .stderr
+            .lock()
+            .iter()
+            .rev()
+            .find(|line| line.contains("open failed"))
+            .cloned();
+        match refused {
+            Some(line) => error.wrap_err(format!(
+                "the SSH host could not reach the server ({line}); the URL must be the \
+                 server's address as seen from the SSH host"
+            )),
+            None => error,
+        }
     }
 
     /// Call `listener` when `ssh` exits, comes back, or fails to.
@@ -560,6 +666,7 @@ async fn bridge(listener: tokio::net::TcpListener, socket: PathBuf, cancel: Canc
 /// Watch `proc`; when it exits, restart it with backoff until `cancel`.
 async fn supervise(
     mut proc: Proc,
+    stderr: Lines,
     args: Vec<OsString>,
     local: LocalEnd,
     listener: Listener,
@@ -587,6 +694,7 @@ async fn supervise(
 
         let mut backoff = Duration::from_secs(1);
         let mut reported = false;
+        let mut last_detail = String::new();
         proc = loop {
             tokio::select! {
                 () = cancel.cancelled() => return,
@@ -598,7 +706,7 @@ async fn supervise(
                 // The old socket would look ready before the new ssh is.
                 let _ = std::fs::remove_file(path);
             }
-            let attempt = match Proc::spawn(&args) {
+            let attempt = match Proc::spawn(&args, &stderr) {
                 Ok(mut next) => {
                     let ready = tokio::select! {
                         () = cancel.cancelled() => {
@@ -624,7 +732,14 @@ async fn supervise(
                     break next;
                 }
                 Err(detail) => {
-                    log::warn!("ssh tunnel restart failed: {detail}");
+                    // Retried every `MAX_BACKOFF` until it works or the
+                    // session ends: log each reason once.
+                    if detail == last_detail {
+                        log::debug!("ssh tunnel restart failed again: {detail}");
+                    } else {
+                        log::warn!("ssh tunnel restart failed: {detail}");
+                        last_detail.clone_from(&detail);
+                    }
                     if !reported {
                         reported = true;
                         emit(TunnelEvent::StillDown(detail));
@@ -640,11 +755,12 @@ struct Proc {
     child: Child,
     pid: Option<u32>,
     /// `ssh`'s last stderr lines; every line is also logged.
-    stderr: Arc<Mutex<Vec<String>>>,
+    stderr: Lines,
 }
 
 impl Proc {
-    fn spawn(args: &[OsString]) -> Result<Self> {
+    /// Start `ssh args…`; its stderr lines replace `stderr`'s.
+    fn spawn(args: &[OsString], stderr: &Lines) -> Result<Self> {
         let mut command = Command::new("ssh");
         command
             .args(args)
@@ -652,8 +768,8 @@ impl Proc {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        #[cfg(target_os = "linux")]
-        stop_with_parent(&mut command);
+        #[cfg(unix)]
+        prepare_child(&mut command);
         let mut child = command.spawn().map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 eyre!("`ssh` was not found: install OpenSSH or put `ssh` on PATH")
@@ -665,7 +781,8 @@ impl Proc {
         if let Some(pid) = pid {
             CHILDREN.lock().push(pid);
         }
-        let stderr = Arc::new(Mutex::new(Vec::new()));
+        stderr.lock().clear();
+        let stderr = stderr.clone();
         if let Some(pipe) = child.stderr.take() {
             tokio::spawn(collect_stderr(pipe, stderr.clone()));
         }
@@ -713,24 +830,39 @@ impl Drop for Proc {
     }
 }
 
-/// Have the kernel stop `ssh` when rrover dies, even by `SIGKILL`, which
-/// runs no destructor. Linux ties this to the spawning *thread*: tunnels
-/// are spawned on the main thread or a runtime worker, which live as long
-/// as rrover does.
-#[cfg(target_os = "linux")]
-fn stop_with_parent(command: &mut Command) {
+/// Set `ssh` up so that only rrover ends it:
+///
+/// - It ignores `SIGINT` and `SIGQUIT`. A Ctrl-C or Ctrl-\\ meant for the
+///   external editor (the terminal is not in raw mode then) reaches every
+///   process in rrover's group, `ssh` too. `ssh` keeps an ignored signal
+///   ignored; rrover's own handler stops it ([`stop_on_signals`]).
+/// - On Linux the kernel stops it when rrover dies, even by `SIGKILL`,
+///   which runs no destructor. Linux ties this to the spawning *thread*:
+///   tunnels are spawned on the main thread or a runtime worker, which live
+///   as long as rrover does.
+#[cfg(unix)]
+fn prepare_child(command: &mut Command) {
+    #[cfg(target_os = "linux")]
     // SAFETY: `getpid` has no preconditions.
     let parent = unsafe { libc::getpid() };
     // SAFETY: between fork and exec the closure calls only the
-    // async-signal-safe `prctl`, `getppid` and `_exit`.
+    // async-signal-safe `signal`, `prctl`, `getppid` and `_exit`.
     unsafe {
         command.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
-                return Err(std::io::Error::last_os_error());
+            for signal in [libc::SIGINT, libc::SIGQUIT] {
+                if libc::signal(signal, libc::SIG_IGN) == libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
+                }
             }
-            // rrover died before `prctl`: no signal would come.
-            if libc::getppid() != parent {
-                libc::_exit(1);
+            #[cfg(target_os = "linux")]
+            {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // rrover died before `prctl`: no signal would come.
+                if libc::getppid() != parent {
+                    libc::_exit(1);
+                }
             }
             Ok(())
         });
@@ -797,7 +929,7 @@ fn free_port() -> Result<u16> {
 }
 
 /// Log each stderr line of `ssh` and keep the last [`STDERR_LINES`].
-async fn collect_stderr(pipe: tokio::process::ChildStderr, lines: Arc<Mutex<Vec<String>>>) {
+async fn collect_stderr(pipe: tokio::process::ChildStderr, lines: Lines) {
     let mut reader = BufReader::new(pipe).lines();
     while let Ok(Some(line)) = reader.next_line().await {
         let line = crate::redis_client::escape::printable(line.trim()).into_owned();
@@ -861,10 +993,16 @@ mod tests {
     use super::{ssh_args, LocalEnd, SshProfile, SshTarget};
 
     fn args(ssh: &SshTarget, local: &LocalEnd, host: &str) -> Vec<String> {
-        ssh_args(ssh, local, host, 6379)
-            .into_iter()
-            .map(|a| a.into_string().unwrap())
-            .collect()
+        ssh_args(
+            ssh,
+            local,
+            host,
+            6379,
+            &["ConnectTimeout=10", "ServerAliveInterval=15"],
+        )
+        .into_iter()
+        .map(|a| a.into_string().unwrap())
+        .collect()
     }
 
     #[test]
@@ -898,6 +1036,30 @@ mod tests {
             "{joined}"
         );
         assert!(!joined.contains("StrictHostKeyChecking"), "{joined}");
+    }
+
+    /// `-o` beats `~/.ssh/config`: a default rrover passes would silently
+    /// replace the user's own value, so it's left out when one is set.
+    #[tokio::test]
+    async fn soft_defaults_leave_what_the_user_set_alone() {
+        if std::process::Command::new("ssh")
+            .arg("-V")
+            .output()
+            .is_err()
+        {
+            return; // no OpenSSH here
+        }
+        let ssh = SshTarget::from_profile(&SshProfile {
+            host: "example.invalid".into(),
+            options: vec!["ServerAliveInterval=7".into()],
+            ..SshProfile::default()
+        })
+        .unwrap();
+        let soft = super::soft_defaults(&ssh).await;
+        assert!(
+            !soft.iter().any(|o| o.starts_with("ServerAliveInterval")),
+            "{soft:?}"
+        );
     }
 
     #[test]
@@ -946,18 +1108,32 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dirs_of_gone_processes_are_swept() {
-        let parent = std::env::temp_dir().join(format!("rrover-sweep-test-{}", std::process::id()));
+        // Short: the socket path must fit in `sun_path`.
+        let parent = std::path::Path::new("/tmp").join(format!("rrsw-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&parent);
         std::fs::create_dir_all(&parent).unwrap();
         // pid_t::MAX is never a running process; our own pid is.
-        let gone = parent.join(format!("rrover-ssh-{}-1", libc::pid_t::MAX));
+        let dead = |n: u8| parent.join(format!("rrover-ssh-{}-{n}", libc::pid_t::MAX));
+        let (gone, recent, serving) = (dead(1), dead(2), dead(3));
         let ours = parent.join(format!("rrover-ssh-{}-2", std::process::id()));
         let other = parent.join("unrelated");
-        for dir in [&gone, &ours, &other] {
+        for dir in [&gone, &recent, &serving, &ours, &other] {
             std::fs::create_dir(dir).unwrap();
+        }
+        // A pid this process can't see may live in another PID namespace:
+        // a directory whose socket answers is kept, whatever its age.
+        let _listener =
+            std::os::unix::net::UnixListener::bind(serving.join(super::SOCKET)).unwrap();
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_mins(10);
+        for dir in [&gone, &serving] {
+            std::fs::File::open(dir)
+                .unwrap()
+                .set_modified(long_ago)
+                .unwrap();
         }
         super::sweep_stale_dirs(&parent);
         assert!(!gone.exists());
+        assert!(recent.exists() && serving.exists());
         assert!(ours.exists() && other.exists());
         std::fs::remove_dir_all(&parent).unwrap();
     }
