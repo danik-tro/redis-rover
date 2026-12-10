@@ -276,6 +276,7 @@ pub mod internals {
         load as load_session, path_in as session_path, save as save_session, SavedSort,
         SavedSortKey, SavedSub, SavedSubKind, SessionFile, SessionState,
     };
+    pub use crate::ssh::{SshProfile, SshTarget, Tunnel};
     pub use crate::state::{FrameData, SharedState};
     pub use crate::target::Environment;
     pub use crate::widgets::confirm::ConfirmPopup;

@@ -149,6 +149,10 @@ impl fmt::Display for SshTarget {
 /// prompt included. Unreachable hosts fail sooner, on `ConnectTimeout`.
 const READY_TIMEOUT: Duration = Duration::from_mins(2);
 
+/// The socket's name in the tunnel's private directory.
+#[cfg(unix)]
+const SOCKET: &str = "redis.sock";
+
 /// How many of `ssh`'s last stderr lines an error quotes.
 const STDERR_LINES: usize = 8;
 
@@ -290,19 +294,70 @@ struct PrivateDir(PathBuf);
 
 #[cfg(unix)]
 impl PrivateDir {
-    /// A new `0700` directory in the temp dir. `mkdir` never follows a
+    /// A new `0700` directory in the temp dir (`/tmp` if the socket path
+    /// there would be too long for a unix socket). `mkdir` never follows a
     /// symlink and fails if the name is taken, so nobody else's directory
     /// is used.
     fn create() -> std::io::Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
+        /// `sun_path` holds 104 bytes on macOS, 108 on Linux.
+        const MAX_SOCKET_PATH: usize = 100;
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos());
-        let path =
-            std::env::temp_dir().join(format!("rrover-ssh-{}-{nanos:x}", std::process::id()));
+        let name = format!("rrover-ssh-{}-{nanos:x}", std::process::id());
+        let mut path = std::env::temp_dir().join(&name);
+        if path.join(SOCKET).as_os_str().len() > MAX_SOCKET_PATH {
+            path = Path::new("/tmp").join(&name);
+        }
+        if let Some(parent) = path.parent() {
+            sweep_stale_dirs(parent);
+        }
         std::fs::DirBuilder::new().mode(0o700).create(&path)?;
         Ok(Self(path))
     }
+}
+
+/// Remove the tunnel directories of rrover processes that are gone (killed
+/// before they could clean up). Only directories of this user, never a
+/// symlink.
+#[cfg(unix)]
+fn sweep_stale_dirs(parent: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    // SAFETY: `geteuid` has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("rrover-ssh-"))
+            .and_then(|rest| rest.split('-').next())
+            .and_then(|pid| pid.parse::<libc::pid_t>().ok())
+        else {
+            continue;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if !meta.is_dir() || meta.uid() != uid || is_running(pid) {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(entry.path());
+    }
+}
+
+/// Whether a process `pid` exists (it may belong to another user).
+#[cfg(unix)]
+fn is_running(pid: libc::pid_t) -> bool {
+    if pid <= 0 {
+        return true;
+    }
+    // SAFETY: signal 0 only checks that the process exists.
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    alive || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 #[cfg(unix)]
@@ -338,7 +393,7 @@ impl Tunnel {
         } else {
             let dir = PrivateDir::create()
                 .map_err(|e| eyre!("can't create a directory for the ssh tunnel: {e}"))?;
-            (LocalEnd::Unix(dir.0.join("redis.sock")), Some(dir))
+            (LocalEnd::Unix(dir.0.join(SOCKET)), Some(dir))
         };
         #[cfg(not(unix))]
         let local = {
@@ -459,6 +514,11 @@ async fn collect_stderr(pipe: tokio::process::ChildStderr, lines: Arc<Mutex<Vec<
     while let Ok(Some(line)) = reader.next_line().await {
         let line = crate::redis_client::escape::printable(line.trim()).into_owned();
         if line.is_empty() {
+            continue;
+        }
+        // Said for every connection over a unix socket; harmless.
+        if line.contains("TCP_NODELAY") {
+            log::debug!("ssh: {line}");
             continue;
         }
         log::warn!("ssh: {line}");
@@ -593,6 +653,25 @@ mod tests {
             panic!("TLS dropped");
         };
         assert_eq!((host.as_str(), port, insecure), ("127.0.0.1", 41000, true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dirs_of_gone_processes_are_swept() {
+        let parent = std::env::temp_dir().join(format!("rrover-sweep-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&parent);
+        std::fs::create_dir_all(&parent).unwrap();
+        // pid_t::MAX is never a running process; our own pid is.
+        let gone = parent.join(format!("rrover-ssh-{}-1", libc::pid_t::MAX));
+        let ours = parent.join(format!("rrover-ssh-{}-2", std::process::id()));
+        let other = parent.join("unrelated");
+        for dir in [&gone, &ours, &other] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        super::sweep_stale_dirs(&parent);
+        assert!(!gone.exists());
+        assert!(ours.exists() && other.exists());
+        std::fs::remove_dir_all(&parent).unwrap();
     }
 
     #[cfg(unix)]
