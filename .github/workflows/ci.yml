@@ -164,3 +164,7 @@ jobs:
 
       - name: Sentinel tests
         run: cargo +1.97.1 test --locked --test sentinel -- --ignored --test-threads=1
+
+      # sshd + Redis on the container's loopback; uses the runner's OpenSSH.
+      - name: SSH tunnel tests
+        run: cargo +1.97.1 test --locked --test ssh -- --ignored --test-threads=1
