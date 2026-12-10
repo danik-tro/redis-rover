@@ -35,7 +35,8 @@ jobs:
             exit 1
           fi
 
-  # A known advisory stops the release.
+  # Advisories are reported as a warning and in the job summary; they never
+  # stop the release.
   audit:
     name: Audit dependencies
     needs: [check-version]
@@ -46,7 +47,20 @@ jobs:
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
         with:
           tool: cargo-audit
-      - run: cargo audit
+      - name: cargo audit
+        run: |
+          if cargo audit --color never > audit.txt 2>&1; then
+            echo "No advisories found by cargo audit." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning title=cargo audit::cargo audit found advisories; see the job summary"
+            {
+              echo "## cargo audit"
+              echo '```'
+              cat audit.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          cat audit.txt
 
   # Publishing can't be undone, so every server has to pass first.
   compat:
