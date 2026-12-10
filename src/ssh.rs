@@ -4,9 +4,22 @@
 //! It runs the system `ssh` (`ssh -N -L …`), so the user's `~/.ssh/config`,
 //! agent, jump hosts and `known_hosts` apply, and no SSH stack is built in.
 
-use std::{fmt, path::PathBuf};
+use std::{
+    ffi::OsString,
+    fmt,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
 
+use color_eyre::eyre::{eyre, Result};
+use parking_lot::Mutex;
 use serde::Deserialize;
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::{Child, Command},
+};
 
 /// `ssh: { host, user, port, identity_file, jump, options }` of a profile.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -132,6 +145,331 @@ impl fmt::Display for SshTarget {
     }
 }
 
+/// How long `ssh` may take to set the tunnel up, a passphrase or password
+/// prompt included. Unreachable hosts fail sooner, on `ConnectTimeout`.
+const READY_TIMEOUT: Duration = Duration::from_mins(2);
+
+/// How many of `ssh`'s last stderr lines an error quotes.
+const STDERR_LINES: usize = 8;
+
+/// Where the tunnel's local end listens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalEnd {
+    /// A socket in a private directory: no TCP port is opened at all.
+    #[cfg(unix)]
+    Unix(PathBuf),
+    /// A port on `127.0.0.1` (TLS, which redis-rs can't run over a unix
+    /// socket, and Windows).
+    Tcp(u16),
+}
+
+impl LocalEnd {
+    /// The address to reach the server through, with `remote`'s TLS
+    /// settings kept.
+    #[must_use]
+    pub fn addr(&self, remote: &redis::ConnectionAddr) -> redis::ConnectionAddr {
+        match (self, remote) {
+            (
+                Self::Tcp(port),
+                redis::ConnectionAddr::TcpTls {
+                    insecure,
+                    tls_params,
+                    ..
+                },
+            ) => redis::ConnectionAddr::TcpTls {
+                host: "127.0.0.1".to_owned(),
+                port: *port,
+                insecure: *insecure,
+                tls_params: tls_params.clone(),
+            },
+            (Self::Tcp(port), _) => redis::ConnectionAddr::Tcp("127.0.0.1".to_owned(), *port),
+            #[cfg(unix)]
+            (Self::Unix(path), _) => redis::ConnectionAddr::Unix(path.clone()),
+        }
+    }
+}
+
+/// The `ssh` arguments for a tunnel from `local` to `host:port` as seen
+/// from the SSH host. The options that make the tunnel work come first, as
+/// `ssh` keeps the first value of each; the user's options can override
+/// the rest.
+#[must_use]
+pub fn ssh_args(ssh: &SshTarget, local: &LocalEnd, host: &str, port: u16) -> Vec<OsString> {
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    let forward = match local {
+        #[cfg(unix)]
+        LocalEnd::Unix(path) => {
+            let mut forward = path.as_os_str().to_owned();
+            forward.push(format!(":{host}:{port}"));
+            forward
+        }
+        LocalEnd::Tcp(local_port) => format!("127.0.0.1:{local_port}:{host}:{port}").into(),
+    };
+    let mut args: Vec<OsString> = Vec::new();
+    let mut push = |a: &str| args.push(a.into());
+    // No shell, no stdin, no tty: only the forward.
+    push("-N");
+    push("-n");
+    push("-T");
+    for option in [
+        "ExitOnForwardFailure=yes",
+        // A shared master connection would hold the forward, not this
+        // process, which then can't tell when it ends.
+        "ControlPath=none",
+        "StreamLocalBindUnlink=yes",
+    ] {
+        push("-o");
+        push(option);
+    }
+    for option in &ssh.options {
+        push("-o");
+        push(option.trim());
+    }
+    for option in [
+        "ConnectTimeout=10",
+        "ServerAliveInterval=15",
+        "ServerAliveCountMax=3",
+        "LogLevel=ERROR",
+    ] {
+        push("-o");
+        push(option);
+    }
+    if let Some(port) = ssh.port {
+        push("-p");
+        push(&port.to_string());
+    }
+    if let Some(jump) = &ssh.jump {
+        push("-J");
+        push(jump);
+    }
+    if let Some(identity) = &ssh.identity_file {
+        args.push("-i".into());
+        args.push(identity.as_os_str().to_owned());
+    }
+    args.push("-L".into());
+    args.push(forward);
+    args.push("--".into());
+    args.push(ssh.destination().into());
+    args
+}
+
+/// The pids of the running `ssh` children, for the panic hook, which ends
+/// the process without running destructors.
+static CHILDREN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Stop every tunnel's `ssh`. For the panic hook only; a tunnel stops its
+/// own when dropped.
+pub fn kill_all() {
+    let pids = std::mem::take(&mut *CHILDREN.lock());
+    #[cfg(unix)]
+    for pid in pids {
+        if let Ok(pid) = libc::pid_t::try_from(pid) {
+            // SAFETY: sends SIGTERM to a child this process spawned.
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    drop(pids);
+}
+
+fn forget_child(pid: Option<u32>) {
+    if let Some(pid) = pid {
+        CHILDREN.lock().retain(|p| *p != pid);
+    }
+}
+
+/// A private directory for the tunnel's socket, removed on drop.
+#[cfg(unix)]
+struct PrivateDir(PathBuf);
+
+#[cfg(unix)]
+impl PrivateDir {
+    /// A new `0700` directory in the temp dir. `mkdir` never follows a
+    /// symlink and fails if the name is taken, so nobody else's directory
+    /// is used.
+    fn create() -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let path =
+            std::env::temp_dir().join(format!("rrover-ssh-{}-{nanos:x}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self(path))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A running `ssh -N -L`. Dropping it stops `ssh` and removes the socket.
+pub struct Tunnel {
+    child: Child,
+    pid: Option<u32>,
+    local: LocalEnd,
+    /// `ssh`'s last stderr lines; every line is also logged.
+    stderr: Arc<Mutex<Vec<String>>>,
+    #[cfg(unix)]
+    _dir: Option<PrivateDir>,
+}
+
+impl Tunnel {
+    /// Start `ssh` and wait until the forward is up. `tls`: the client will
+    /// speak TLS through it, which needs a TCP local end.
+    ///
+    /// # Errors
+    ///
+    /// `ssh` isn't installed, exits (host key, auth, forward refused; the
+    /// error quotes its stderr), or isn't ready within [`READY_TIMEOUT`].
+    pub async fn open(ssh: &SshTarget, host: &str, port: u16, tls: bool) -> Result<Self> {
+        #[cfg(unix)]
+        let (local, dir) = if tls {
+            (LocalEnd::Tcp(free_port()?), None)
+        } else {
+            let dir = PrivateDir::create()
+                .map_err(|e| eyre!("can't create a directory for the ssh tunnel: {e}"))?;
+            (LocalEnd::Unix(dir.0.join("redis.sock")), Some(dir))
+        };
+        #[cfg(not(unix))]
+        let local = {
+            let _ = tls;
+            LocalEnd::Tcp(free_port()?)
+        };
+        let args = ssh_args(ssh, &local, host, port);
+        log::info!("Opening an ssh tunnel through {ssh} to {host}:{port}");
+        let mut child = Command::new("ssh")
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    eyre!("`ssh` was not found: install OpenSSH or put `ssh` on PATH")
+                } else {
+                    eyre!("can't start `ssh`: {e}")
+                }
+            })?;
+        let pid = child.id();
+        if let Some(pid) = pid {
+            CHILDREN.lock().push(pid);
+        }
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        if let Some(pipe) = child.stderr.take() {
+            tokio::spawn(collect_stderr(pipe, stderr.clone()));
+        }
+        let mut tunnel = Self {
+            child,
+            pid,
+            local,
+            stderr,
+            #[cfg(unix)]
+            _dir: dir,
+        };
+        tunnel
+            .wait_ready(READY_TIMEOUT)
+            .await
+            .map_err(|e| eyre!("ssh tunnel through {} failed: {e}", ssh.host))?;
+        log::info!("ssh tunnel through {ssh} is up");
+        Ok(tunnel)
+    }
+
+    /// Where the client connects.
+    #[must_use]
+    pub fn local(&self) -> &LocalEnd {
+        &self.local
+    }
+
+    async fn wait_ready(&mut self, within: Duration) -> Result<(), String> {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                // Let the reader catch the last lines.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                return Err(self.exit_detail(&status.to_string()));
+            }
+            if is_listening(&self.local).await {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!("not ready after {}s", within.as_secs()));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// `ssh`'s last stderr lines, or `status` if it printed nothing.
+    fn exit_detail(&self, status: &str) -> String {
+        let lines = self.stderr.lock();
+        if lines.is_empty() {
+            format!("ssh exited ({status})")
+        } else {
+            lines.join("; ")
+        }
+    }
+
+    /// Stop `ssh` and wait for it.
+    pub async fn close(mut self) {
+        let _ = self.child.kill().await;
+        forget_child(self.pid.take());
+    }
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        // `kill_on_drop` stops the child.
+        forget_child(self.pid.take());
+    }
+}
+
+/// Whether the forward accepts connections yet. `ssh` creates the socket or
+/// opens the port only once it is logged in and the forward is set up.
+async fn is_listening(local: &LocalEnd) -> bool {
+    match local {
+        #[cfg(unix)]
+        LocalEnd::Unix(path) => Path::new(path).exists(),
+        LocalEnd::Tcp(port) => tokio::net::TcpStream::connect(("127.0.0.1", *port))
+            .await
+            .is_ok(),
+    }
+}
+
+/// A port on `127.0.0.1` that is free now. `ssh` binds it a moment later;
+/// if someone takes it meanwhile, `ExitOnForwardFailure` makes that an error.
+fn free_port() -> Result<u16> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .map_err(|e| eyre!("can't find a free local port for the ssh tunnel: {e}"))?;
+    Ok(listener.local_addr()?.port())
+}
+
+/// Log each stderr line of `ssh` and keep the last [`STDERR_LINES`].
+async fn collect_stderr(pipe: tokio::process::ChildStderr, lines: Arc<Mutex<Vec<String>>>) {
+    let mut reader = BufReader::new(pipe).lines();
+    while let Ok(Some(line)) = reader.next_line().await {
+        let line = crate::redis_client::escape::printable(line.trim()).into_owned();
+        if line.is_empty() {
+            continue;
+        }
+        log::warn!("ssh: {line}");
+        let mut lines = lines.lock();
+        if lines.len() == STDERR_LINES {
+            lines.remove(0);
+        }
+        lines.push(line);
+    }
+}
+
 /// `host`, `host:22`, `[::1]:22` or a bare IPv6 address.
 fn split_host_port(value: &str) -> Result<(String, Option<u16>), String> {
     let parse_port = |port: &str| {
@@ -172,7 +510,102 @@ fn check_word(name: &str, value: &str) -> Result<(), String> {
 mod tests {
     use pretty_assertions::assert_eq;
 
-    use super::{SshProfile, SshTarget};
+    use super::{ssh_args, LocalEnd, SshProfile, SshTarget};
+
+    fn args(ssh: &SshTarget, local: &LocalEnd, host: &str) -> Vec<String> {
+        ssh_args(ssh, local, host, 6379)
+            .into_iter()
+            .map(|a| a.into_string().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn ssh_args_forward_only_and_keep_the_tunnel_options_first() {
+        let ssh = SshTarget::from_profile(&SshProfile {
+            host: "bastion".into(),
+            user: Some("deploy".into()),
+            port: Some(2222),
+            identity_file: Some("/keys/id".into()),
+            jump: Some("gw".into()),
+            options: vec![
+                "ServerAliveInterval=5".into(),
+                "ExitOnForwardFailure=no".into(),
+            ],
+        })
+        .unwrap();
+        let args = args(&ssh, &LocalEnd::Tcp(40000), "10.0.3.7");
+        let joined = args.join(" ");
+        assert!(
+            joined.starts_with("-N -n -T -o ExitOnForwardFailure=yes"),
+            "{joined}"
+        );
+        // `ssh` keeps the first value: ours for the tunnel, the user's for
+        // the rest.
+        let at = |needle: &str| joined.find(needle).unwrap();
+        assert!(at("ExitOnForwardFailure=yes") < at("ExitOnForwardFailure=no"));
+        assert!(at("ServerAliveInterval=5") < at("ServerAliveInterval=15"));
+        assert!(joined.contains("-p 2222 -J gw -i /keys/id"), "{joined}");
+        assert!(
+            joined.ends_with("-L 127.0.0.1:40000:10.0.3.7:6379 -- deploy@bastion"),
+            "{joined}"
+        );
+        assert!(!joined.contains("StrictHostKeyChecking"), "{joined}");
+    }
+
+    #[test]
+    fn ipv6_remote_hosts_are_bracketed() {
+        let ssh = SshTarget::parse_flag("b").unwrap();
+        let joined = args(&ssh, &LocalEnd::Tcp(1), "::1").join(" ");
+        assert!(joined.contains("-L 127.0.0.1:1:[::1]:6379"), "{joined}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_local_end_forwards_a_socket() {
+        let ssh = SshTarget::parse_flag("b").unwrap();
+        let local = LocalEnd::Unix("/tmp/d/redis.sock".into());
+        let joined = args(&ssh, &local, "127.0.0.1").join(" ");
+        assert!(
+            joined.contains("-L /tmp/d/redis.sock:127.0.0.1:6379 -- b"),
+            "{joined}"
+        );
+        assert_eq!(
+            local.addr(&redis::ConnectionAddr::Tcp("127.0.0.1".into(), 6379)),
+            redis::ConnectionAddr::Unix("/tmp/d/redis.sock".into())
+        );
+    }
+
+    #[test]
+    fn a_tcp_local_end_keeps_tls() {
+        let remote = redis::ConnectionAddr::TcpTls {
+            host: "cache.internal".into(),
+            port: 6380,
+            insecure: true,
+            tls_params: None,
+        };
+        let redis::ConnectionAddr::TcpTls {
+            host,
+            port,
+            insecure,
+            ..
+        } = LocalEnd::Tcp(41000).addr(&remote)
+        else {
+            panic!("TLS dropped");
+        };
+        assert_eq!((host.as_str(), port, insecure), ("127.0.0.1", 41000, true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_private_dir_is_owner_only_and_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = super::PrivateDir::create().unwrap();
+        let path = dir.0.clone();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        drop(dir);
+        assert!(!path.exists());
+    }
 
     fn flag(value: &str) -> (Option<String>, String, Option<u16>) {
         let t = SshTarget::parse_flag(value).unwrap();
