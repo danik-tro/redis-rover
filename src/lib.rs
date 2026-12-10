@@ -102,6 +102,12 @@ pub async fn run(args: Cli) -> Result<()> {
     // Before the TUI: `ssh` may prompt on the terminal. Dropped on any
     // early return, which stops `ssh`.
     let tunnel = target.open_tunnel().await?;
+    if let Some(tunnel) = &tunnel {
+        let tx = tx.clone();
+        tunnel.on_event(move |event| {
+            action::try_send_action(&tx, action::Action::Notice(event.message()));
+        });
+    }
     let (client, cluster) = target.clients()?;
     let client = target.resolve_master(client).await?;
     let label = target.label(client.get_connection_info());
@@ -276,7 +282,7 @@ pub mod internals {
         load as load_session, path_in as session_path, save as save_session, SavedSort,
         SavedSortKey, SavedSub, SavedSubKind, SessionFile, SessionState,
     };
-    pub use crate::ssh::{SshProfile, SshTarget, Tunnel};
+    pub use crate::ssh::{SshProfile, SshTarget, Tunnel, TunnelEvent};
     pub use crate::state::{FrameData, SharedState};
     pub use crate::target::Environment;
     pub use crate::widgets::confirm::ConfirmPopup;

@@ -19,7 +19,9 @@ use serde::Deserialize;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
+    task::JoinHandle,
 };
+use tokio_util::sync::CancellationToken;
 
 /// `ssh: { host, user, port, identity_file, jump, options }` of a profile.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -367,13 +369,44 @@ impl Drop for PrivateDir {
     }
 }
 
-/// A running `ssh -N -L`. Dropping it stops `ssh` and removes the socket.
+/// What a tunnel's supervisor reports during a session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TunnelEvent {
+    /// `ssh` exited; it is being restarted.
+    Lost,
+    /// A new `ssh` is up on the same local end.
+    Restored,
+    /// The first restart of an outage failed (`ssh`'s last stderr); it is
+    /// retried with backoff.
+    StillDown(String),
+}
+
+impl TunnelEvent {
+    /// The toast for it.
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self {
+            Self::Lost => "ssh tunnel lost · reconnecting".to_owned(),
+            Self::Restored => "ssh tunnel back up".to_owned(),
+            Self::StillDown(detail) => format!("ssh tunnel still down: {detail}"),
+        }
+    }
+}
+
+type Listener = Arc<Mutex<Option<Box<dyn Fn(TunnelEvent) + Send + Sync>>>>;
+
+/// How long a restarted `ssh` may take; it can't prompt, so no human waits.
+const RESTART_READY_TIMEOUT: Duration = Duration::from_secs(30);
+/// The longest wait between two restarts.
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// A running `ssh -N -L`, restarted if it exits. Dropping it stops `ssh`
+/// and removes the socket.
 pub struct Tunnel {
-    child: Child,
-    pid: Option<u32>,
     local: LocalEnd,
-    /// `ssh`'s last stderr lines; every line is also logged.
-    stderr: Arc<Mutex<Vec<String>>>,
+    listener: Listener,
+    cancel: CancellationToken,
+    supervisor: Option<JoinHandle<()>>,
     #[cfg(unix)]
     _dir: Option<PrivateDir>,
 }
@@ -402,8 +435,156 @@ impl Tunnel {
         };
         let args = ssh_args(ssh, &local, host, port);
         log::info!("Opening an ssh tunnel through {ssh} to {host}:{port}");
+        let mut first = Proc::spawn(&args)?;
+        first
+            .wait_ready(&local, READY_TIMEOUT)
+            .await
+            .map_err(|e| eyre!("ssh tunnel through {} failed: {e}", ssh.host))?;
+        log::info!("ssh tunnel through {ssh} is up");
+
+        // A restart runs under the TUI: it must never prompt.
+        let mut restart_args = args;
+        restart_args.splice(3..3, ["-o".into(), "BatchMode=yes".into()]);
+        let listener: Listener = Arc::new(Mutex::new(None));
+        let cancel = CancellationToken::new();
+        let supervisor = tokio::spawn(supervise(
+            first,
+            restart_args,
+            local.clone(),
+            listener.clone(),
+            cancel.clone(),
+        ));
+        Ok(Self {
+            local,
+            listener,
+            cancel,
+            supervisor: Some(supervisor),
+            #[cfg(unix)]
+            _dir: dir,
+        })
+    }
+
+    /// Where the client connects.
+    #[must_use]
+    pub fn local(&self) -> &LocalEnd {
+        &self.local
+    }
+
+    /// Call `listener` when `ssh` exits, comes back, or fails to.
+    pub fn on_event(&self, listener: impl Fn(TunnelEvent) + Send + Sync + 'static) {
+        *self.listener.lock() = Some(Box::new(listener));
+    }
+
+    /// Stop `ssh` and wait for it.
+    pub async fn close(mut self) {
+        self.cancel.cancel();
+        if let Some(supervisor) = self.supervisor.take() {
+            let _ = supervisor.await;
+        }
+    }
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        // Dropping the supervisor's future drops the child, which
+        // `kill_on_drop` stops.
+        if let Some(supervisor) = self.supervisor.take() {
+            supervisor.abort();
+        }
+    }
+}
+
+/// Watch `proc`; when it exits, restart it with backoff until `cancel`.
+async fn supervise(
+    mut proc: Proc,
+    args: Vec<OsString>,
+    local: LocalEnd,
+    listener: Listener,
+    cancel: CancellationToken,
+) {
+    let emit = |event: TunnelEvent| {
+        if let Some(listener) = listener.lock().as_ref() {
+            listener(event);
+        }
+    };
+    loop {
+        let status = tokio::select! {
+            () = cancel.cancelled() => {
+                proc.stop().await;
+                return;
+            }
+            status = proc.child.wait() => status,
+        };
+        // Let the reader catch the last lines.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let status = status.map_or_else(|e| e.to_string(), |s| s.to_string());
+        log::warn!("ssh tunnel lost: {}", proc.exit_detail(&status));
+        drop(proc);
+        emit(TunnelEvent::Lost);
+
+        let mut backoff = Duration::from_secs(1);
+        let mut reported = false;
+        proc = loop {
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                () = tokio::time::sleep(backoff) => {}
+            }
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+            #[cfg(unix)]
+            if let LocalEnd::Unix(path) = &local {
+                // The old socket would look ready before the new ssh is.
+                let _ = std::fs::remove_file(path);
+            }
+            let attempt = match Proc::spawn(&args) {
+                Ok(mut next) => {
+                    let ready = tokio::select! {
+                        () = cancel.cancelled() => {
+                            next.stop().await;
+                            return;
+                        }
+                        ready = next.wait_ready(&local, RESTART_READY_TIMEOUT) => ready,
+                    };
+                    match ready {
+                        Ok(()) => Ok(next),
+                        Err(detail) => {
+                            next.stop().await;
+                            Err(detail)
+                        }
+                    }
+                }
+                Err(e) => Err(e.to_string()),
+            };
+            match attempt {
+                Ok(next) => {
+                    log::info!("ssh tunnel is back up");
+                    emit(TunnelEvent::Restored);
+                    break next;
+                }
+                Err(detail) => {
+                    log::warn!("ssh tunnel restart failed: {detail}");
+                    if !reported {
+                        reported = true;
+                        emit(TunnelEvent::StillDown(detail));
+                    }
+                }
+            }
+        };
+    }
+}
+
+/// One `ssh` process.
+struct Proc {
+    child: Child,
+    pid: Option<u32>,
+    /// `ssh`'s last stderr lines; every line is also logged.
+    stderr: Arc<Mutex<Vec<String>>>,
+}
+
+impl Proc {
+    fn spawn(args: &[OsString]) -> Result<Self> {
         let mut child = Command::new("ssh")
-            .args(&args)
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -424,29 +605,10 @@ impl Tunnel {
         if let Some(pipe) = child.stderr.take() {
             tokio::spawn(collect_stderr(pipe, stderr.clone()));
         }
-        let mut tunnel = Self {
-            child,
-            pid,
-            local,
-            stderr,
-            #[cfg(unix)]
-            _dir: dir,
-        };
-        tunnel
-            .wait_ready(READY_TIMEOUT)
-            .await
-            .map_err(|e| eyre!("ssh tunnel through {} failed: {e}", ssh.host))?;
-        log::info!("ssh tunnel through {ssh} is up");
-        Ok(tunnel)
+        Ok(Self { child, pid, stderr })
     }
 
-    /// Where the client connects.
-    #[must_use]
-    pub fn local(&self) -> &LocalEnd {
-        &self.local
-    }
-
-    async fn wait_ready(&mut self, within: Duration) -> Result<(), String> {
+    async fn wait_ready(&mut self, local: &LocalEnd, within: Duration) -> Result<(), String> {
         let deadline = tokio::time::Instant::now() + within;
         loop {
             if let Ok(Some(status)) = self.child.try_wait() {
@@ -454,7 +616,7 @@ impl Tunnel {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 return Err(self.exit_detail(&status.to_string()));
             }
-            if is_listening(&self.local).await {
+            if is_listening(local).await {
                 return Ok(());
             }
             if tokio::time::Instant::now() >= deadline {
@@ -475,13 +637,12 @@ impl Tunnel {
     }
 
     /// Stop `ssh` and wait for it.
-    pub async fn close(mut self) {
+    async fn stop(mut self) {
         let _ = self.child.kill().await;
-        forget_child(self.pid.take());
     }
 }
 
-impl Drop for Tunnel {
+impl Drop for Proc {
     fn drop(&mut self) {
         // `kill_on_drop` stops the child.
         forget_child(self.pid.take());

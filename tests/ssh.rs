@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use redis_rover::internals::{SshProfile, SshTarget, Tunnel};
+use redis_rover::internals::{Action, RedisEvent, SshProfile, SshTarget, Tunnel, TunnelEvent};
 use ssh_support::{keygen, SshFixture, REDIS_PORT, SSH_PORT, USER};
 use support::Harness;
 
@@ -224,6 +224,74 @@ async fn the_keyspace_loads_through_the_tunnel() {
     keys.sort();
     assert_eq!(keys.len(), 30, "{keys:?}");
     assert!(keys.iter().all(|k| k.starts_with("ssh:key:")), "{keys:?}");
+    h.shutdown().await;
+    tunnel.close().await;
+}
+
+/// The runner loads keys again, retrying while its connections reconnect.
+async fn loads_again(h: &mut Harness, within: Duration) {
+    let deadline = Instant::now() + within;
+    loop {
+        h.send(RedisEvent::FetchKeys);
+        let answer = h
+            .expect("keys or a failure", |a| {
+                matches!(
+                    a,
+                    Action::LoadKeysIntoKeySpace | Action::KeysLoadAborted | Action::Error(_)
+                )
+            })
+            .await;
+        eprintln!("after the restart: {answer:?}");
+        if answer == Action::LoadKeysIntoKeySpace {
+            // Late answers to the failed attempts.
+            h.drain(Duration::from_millis(500)).await;
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no keys after the tunnel came back"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// A cut tunnel is restarted on the same local end, and the session's
+/// connections carry on through it.
+#[tokio::test]
+#[ignore = "needs Docker and OpenSSH"]
+async fn a_cut_tunnel_is_restarted_and_the_session_carries_on() {
+    let fixture = SshFixture::start();
+    fixture.cli(&["SET", "before", "1"]);
+    let remote = redis::ConnectionAddr::Tcp("127.0.0.1".into(), REDIS_PORT);
+    let tunnel = Tunnel::open(&ssh_target(&fixture), "127.0.0.1", REDIS_PORT, false)
+        .await
+        .expect("the tunnel opens");
+    let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    tunnel.on_event(move |event| {
+        let _ = events_tx.send(event);
+    });
+    let info = redis::IntoConnectionInfo::into_connection_info("redis://127.0.0.1")
+        .expect("a URL")
+        .set_addr(tunnel.local().addr(&remote));
+    let mut h = Harness::new(redis::Client::open(info).expect("a client"), true).await;
+    assert_eq!(h.fetch_all_pages().await, vec!["before".to_owned()]);
+
+    let started = Instant::now();
+    fixture.cut_sessions();
+    for expected in [TunnelEvent::Lost, TunnelEvent::Restored] {
+        let event = tokio::time::timeout(Duration::from_secs(20), events.recv())
+            .await
+            .ok()
+            .flatten();
+        assert_eq!(event, Some(expected));
+    }
+    eprintln!("tunnel back after {:?}", started.elapsed());
+
+    fixture.cli(&["SET", "after", "1"]);
+    loads_again(&mut h, Duration::from_secs(15)).await;
+    let mut keys = h.fetch_all_pages().await;
+    keys.sort();
+    assert_eq!(keys, vec!["after".to_owned(), "before".to_owned()]);
     h.shutdown().await;
     tunnel.close().await;
 }
