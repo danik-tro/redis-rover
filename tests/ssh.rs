@@ -1,0 +1,229 @@
+//! Connecting through an SSH tunnel, against the fixture in `tests/docker`
+//! (sshd plus a Redis on the container's loopback only). Needs Docker and
+//! OpenSSH (`ssh`, `ssh-keygen`, `ssh-keyscan`):
+//! `cargo test --test ssh -- --ignored --test-threads=1`.
+
+mod ssh_support;
+#[path = "support/mod.rs"]
+mod support;
+
+use std::{
+    path::Path,
+    process::{Command, Output, Stdio},
+    sync::atomic::{AtomicU32, Ordering},
+    time::{Duration, Instant},
+};
+
+use redis_rover::internals::{SshProfile, SshTarget, Tunnel};
+use ssh_support::{keygen, SshFixture, REDIS_PORT, SSH_PORT, USER};
+use support::Harness;
+
+/// A failing `ssh` must end rrover well within this.
+const FAIL_WITHIN: Duration = Duration::from_secs(30);
+
+/// `rrover args…` with `config` (JSON5) as its only configuration. Returns
+/// the output and the pid it ran as.
+fn rrover(config: &str, args: &[&str]) -> (Output, u32) {
+    static RUNS: AtomicU32 = AtomicU32::new(0);
+    let run = RUNS.fetch_add(1, Ordering::Relaxed);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("ssh-run-{}-{run}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a config dir");
+    std::fs::write(dir.join("config.json5"), config).expect("write config");
+    let child = Command::new(env!("CARGO_BIN_EXE_rrover"))
+        .args(args)
+        .env("REDIS_ROVER_CONFIG", &dir)
+        .env("REDIS_ROVER_DATA", &dir)
+        .env_remove("REDIS_URL")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("rrover runs");
+    let pid = child.id();
+    let out = child.wait_with_output().expect("rrover ends");
+    let _ = std::fs::remove_dir_all(&dir);
+    (out, pid)
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// A config with profile `t`: the fixture's Redis through its sshd.
+fn profile(fixture: &SshFixture, extra: &str) -> String {
+    format!(
+        r#"{{ profiles: {{ t: {{ url: "{}", ssh: {}, {extra} }} }} }}"#,
+        fixture.redis_url(),
+        fixture.ssh_block()
+    )
+}
+
+/// What `pid` left behind: tunnel directories, and `ssh` processes still
+/// forwarding to one of them.
+fn leftovers(pid: u32) -> (Vec<String>, String) {
+    let prefix = format!("rrover-ssh-{pid}-");
+    let dirs = [std::env::temp_dir(), "/tmp".into()]
+        .iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(&prefix))
+        .collect();
+    let ps = Command::new("pgrep")
+        .args(["-fl", &prefix])
+        .output()
+        .expect("pgrep runs");
+    (dirs, String::from_utf8_lossy(&ps.stdout).trim().to_owned())
+}
+
+fn assert_nothing_left(pid: u32) {
+    let (dirs, processes) = leftovers(pid);
+    assert!(dirs.is_empty(), "tunnel directories left: {dirs:?}");
+    assert!(processes.is_empty(), "ssh left running: {processes}");
+}
+
+#[test]
+#[ignore = "needs Docker and OpenSSH"]
+fn a_profile_reaches_redis_through_the_tunnel_and_cleans_up() {
+    let fixture = SshFixture::start();
+    let (out, pid) = rrover(&profile(&fixture, ""), &["t", "--probe"]);
+    let report = stdout(&out);
+    assert!(out.status.success(), "{report}{}", stderr(&out));
+    assert!(
+        report.contains(&format!("ssh 127.0.0.1 → redis://127.0.0.1:{REDIS_PORT}")),
+        "{report}"
+    );
+    assert!(report.contains("PONG"), "{report}");
+    assert!(report.contains("role      master"), "{report}");
+    assert_nothing_left(pid);
+
+    // The same URL without the tunnel names nothing on this machine.
+    let (out, _) = rrover("{}", &["--url", &fixture.redis_url(), "--probe"]);
+    assert!(!out.status.success(), "{}", stdout(&out));
+}
+
+#[test]
+#[ignore = "needs Docker and OpenSSH"]
+fn print_target_shows_the_tunnel_without_running_ssh() {
+    // No fixture: nothing answers, and nothing has to.
+    let config = r#"{ profiles: { t: { url: "redis://127.0.0.1:6379", ssh: { host: "no-such-host.invalid", user: "ops" } } } }"#;
+    let (out, pid) = rrover(config, &["t", "--print-target"]);
+    let report = stdout(&out);
+    assert!(out.status.success(), "{report}{}", stderr(&out));
+    let rows: Vec<String> = report
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    for expected in [
+        "ssh ops@no-such-host.invalid (profile t)",
+        "environment unknown (ssh tunnel)",
+        "read-only yes (environment default)",
+    ] {
+        assert!(rows.iter().any(|r| r == expected), "{expected}:\n{report}");
+    }
+    assert_nothing_left(pid);
+}
+
+#[test]
+#[ignore = "needs Docker and OpenSSH"]
+fn a_password_command_authenticates_through_the_tunnel() {
+    // Made for this run only, so no password is written in the source.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let password = format!("rr{:x}{nanos:x}", std::process::id());
+    let fixture = SshFixture::start_with_password(&password);
+    let config = profile(
+        &fixture,
+        &format!(r#"password_command: "printf {password}""#),
+    );
+    let (out, _) = rrover(&config, &["t", "--probe"]);
+    let report = stdout(&out);
+    assert!(out.status.success(), "{report}{}", stderr(&out));
+    assert!(report.contains("PONG"), "{report}");
+    assert!(!report.contains(&password), "{report}");
+}
+
+#[test]
+#[ignore = "needs Docker and OpenSSH"]
+fn an_untrusted_host_key_is_refused_fast_and_leaves_nothing() {
+    let fixture = SshFixture::start();
+    std::fs::write(fixture.known_hosts(), "").expect("empty known_hosts");
+    let started = Instant::now();
+    let (out, pid) = rrover(&profile(&fixture, ""), &["t", "--probe"]);
+    let err = stderr(&out);
+    assert!(!out.status.success(), "{}", stdout(&out));
+    assert!(
+        started.elapsed() < FAIL_WITHIN,
+        "took {:?}",
+        started.elapsed()
+    );
+    assert!(err.contains("Host key verification failed"), "{err}");
+    assert_nothing_left(pid);
+}
+
+#[test]
+#[ignore = "needs Docker and OpenSSH"]
+fn a_refused_key_is_reported_fast_and_leaves_nothing() {
+    let fixture = SshFixture::start();
+    keygen(&fixture.dir().join("id")); // a new key the server doesn't know
+    let started = Instant::now();
+    let (out, pid) = rrover(&profile(&fixture, ""), &["t", "--probe"]);
+    let err = stderr(&out);
+    assert!(!out.status.success(), "{}", stdout(&out));
+    assert!(
+        started.elapsed() < FAIL_WITHIN,
+        "took {:?}",
+        started.elapsed()
+    );
+    assert!(err.contains("Permission denied"), "{err}");
+    assert_nothing_left(pid);
+}
+
+fn ssh_target(fixture: &SshFixture) -> SshTarget {
+    SshTarget::from_profile(&SshProfile {
+        host: "127.0.0.1".into(),
+        user: Some(USER.into()),
+        port: Some(SSH_PORT),
+        identity_file: Some(fixture.key()),
+        jump: None,
+        options: vec![
+            format!("UserKnownHostsFile={}", fixture.known_hosts().display()),
+            "StrictHostKeyChecking=yes".into(),
+            "IdentitiesOnly=yes".into(),
+            "BatchMode=yes".into(),
+        ],
+    })
+    .expect("a valid ssh target")
+}
+
+/// The runner's connections all go through one tunnel, as the app's do.
+#[tokio::test]
+#[ignore = "needs Docker and OpenSSH"]
+async fn the_keyspace_loads_through_the_tunnel() {
+    let fixture = SshFixture::start();
+    for i in 0..30 {
+        fixture.cli(&["SET", &format!("ssh:key:{i}"), "v"]);
+    }
+    let remote = redis::ConnectionAddr::Tcp("127.0.0.1".into(), REDIS_PORT);
+    let tunnel = Tunnel::open(&ssh_target(&fixture), "127.0.0.1", REDIS_PORT, false)
+        .await
+        .expect("the tunnel opens");
+    let info = redis::IntoConnectionInfo::into_connection_info("redis://127.0.0.1")
+        .expect("a URL")
+        .set_addr(tunnel.local().addr(&remote));
+    let client = redis::Client::open(info).expect("a client");
+    let mut h = Harness::new(client, true).await;
+    let mut keys = h.fetch_all_pages().await;
+    keys.sort();
+    assert_eq!(keys.len(), 30, "{keys:?}");
+    assert!(keys.iter().all(|k| k.starts_with("ssh:key:")), "{keys:?}");
+    h.shutdown().await;
+    tunnel.close().await;
+}
