@@ -254,10 +254,12 @@ The URL is the address of the Redis server **as seen from the SSH host**: `redis
 How it works:
 
 - rrover runs your system `ssh` (`ssh -N -L …`), so `~/.ssh/config`, your agent, `ProxyJump` and `known_hosts` all apply as they do for `ssh` itself. Host keys are checked the usual way; rrover never turns that off. It adds no SSH library of its own, and `ssh` must be on your `PATH`.
+- rrover adds `ConnectTimeout=10` and `ServerAliveInterval=15` (so a dead link is noticed and the tunnel restarted), but only where neither your `ssh` config nor the profile's `options` set them: yours win.
 - The tunnel opens before the TUI starts, so `ssh` can ask for a passphrase or password in the terminal.
 - On Linux and macOS the tunnel's local end is a unix socket in a private (`0700`) directory, so no TCP port is opened on your machine. With `rediss://` (TLS can't run over a unix socket) rrover also listens on a `127.0.0.1` port that it holds for the whole session and relays to that socket, so no other program can take the port while `ssh` starts or restarts. On Windows `ssh` itself listens on a free `127.0.0.1` port.
 - If `ssh` exits during a session (network drop, bastion restart), rrover starts it again on the same local end, with backoff, and says so in a toast. Restarts never prompt (`BatchMode=yes`), so a key that needs a passphrase must be in your agent for them to work. A command that was running when the tunnel dropped fails once.
-- `ssh` stops when rrover exits, also when rrover is sent `SIGTERM`, `SIGHUP` or `SIGINT` (`kill`, a closed terminal or tmux pane): the TUI quits as it does on Ctrl-C, and a second signal stops `ssh` and exits at once. On Linux `ssh` also stops if rrover is killed with `SIGKILL`; on macOS an `ssh` left by `kill -9` keeps running until its terminal session ends.
+- If the SSH host can't reach the server (a wrong address or port in the URL, nothing listening), the tunnel itself still comes up; the connection error then quotes `ssh`'s reason, such as `open failed: connect failed: Connection refused`.
+- `ssh` stops when rrover exits, also when rrover is sent `SIGTERM`, `SIGHUP` or `SIGINT` (`kill`, a closed terminal or tmux pane): the TUI quits as it does on Ctrl-C, and a second signal stops `ssh` and exits at once. A Ctrl-C typed while the external editor has the terminal doesn't reach `ssh`. On Linux `ssh` also stops if rrover is killed with `SIGKILL`; on macOS an `ssh` left by `kill -9` keeps running until its terminal session ends.
 
 The footer reads `ssh bastion → redis://10.0.3.7:6379`, and `--print-target` shows an `ssh` row. A server behind a tunnel rrover opens is inferred as `unknown` (read-only) unless the profile sets `environment`.
 

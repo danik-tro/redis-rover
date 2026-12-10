@@ -139,6 +139,25 @@ fn a_stop_signal_stops_ssh_too() {
     }
     // Let `ssh` log in and the forward come up.
     std::thread::sleep(Duration::from_secs(1));
+
+    // A Ctrl-C typed while the external editor has the terminal reaches
+    // the whole process group: `ssh` must not drop the tunnel for it.
+    let (_, processes) = leftovers(pid);
+    let ssh_pid = processes
+        .split_whitespace()
+        .next()
+        .expect("an ssh pid")
+        .to_owned();
+    for signal in ["-INT", "-QUIT"] {
+        let _ = Command::new("kill").args([signal, &ssh_pid]).status();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            leftovers(pid).1.starts_with(&ssh_pid),
+            "ssh died of SIG{}",
+            &signal[1..]
+        );
+    }
+
     let killed = Command::new("kill")
         .args(["-TERM", &pid.to_string()])
         .status()
@@ -158,9 +177,30 @@ fn a_stop_signal_stops_ssh_too() {
     };
     assert!(!status.success());
     std::thread::sleep(Duration::from_millis(300));
-    let (_, processes) = leftovers(pid);
-    assert!(processes.is_empty(), "ssh left running: {processes}");
+    assert_nothing_left(pid);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The tunnel comes up whatever the URL; when the SSH host can't reach
+/// the server, the error says so instead of only "connection closed".
+#[test]
+#[ignore = "needs Docker and OpenSSH"]
+fn a_server_the_ssh_host_cant_reach_is_named_as_such() {
+    let fixture = SshFixture::start();
+    let config = format!(
+        r#"{{ profiles: {{ t: {{ url: "redis://127.0.0.1:{}", ssh: {} }} }} }}"#,
+        REDIS_PORT + 1,
+        fixture.ssh_block()
+    );
+    let (out, pid) = rrover(&config, &["t", "--probe"]);
+    assert!(!out.status.success(), "{}", stdout(&out));
+    let error = stderr(&out);
+    assert!(
+        error.contains("the SSH host could not reach the server"),
+        "{error}"
+    );
+    assert!(error.contains("open failed"), "{error}");
+    assert_nothing_left(pid);
 }
 
 #[test]

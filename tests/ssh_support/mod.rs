@@ -94,18 +94,23 @@ impl SshFixture {
         let _ = docker(&["rm", "-f", &name]);
         let key_env = format!("RROVER_FIXTURE_PUBKEY={}", pubkey.trim());
         let auth_env = password.map(|p| format!("RROVER_FIXTURE_PASSWORD={p}"));
-        let publish = format!("{SSH_PORT}:22");
+        // Loopback only: nothing outside this machine reaches the fixture.
+        let publish = format!("127.0.0.1:{SSH_PORT}:22");
         let mut args = vec!["run", "-d", "--name", &name, "-p", &publish, "-e", &key_env];
         if let Some(env) = &auth_env {
             args.extend(["-e", env]);
         }
         args.push(IMAGE);
         let out = docker(&args);
-        assert!(
-            out.status.success(),
-            "docker run failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        if !out.status.success() {
+            // `run` may have created the container before failing (a port
+            // in use): don't leave it behind.
+            let _ = docker(&["rm", "-f", &name]);
+            panic!(
+                "docker run failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
         let fixture = Self {
             name,
             dir,
