@@ -2,7 +2,7 @@
 
 Everything rrover can do, by task. For a first look, start with the [README](../README.md); every default key is in [keybindings.md](keybindings.md).
 
-- [Connecting](#connecting): [flags](#usage), [profiles](#profiles), [environments](#environments), [read-only mode](#read-only-mode), [TLS](#tls), [databases](#databases), [Cluster](#cluster), [Sentinel](#sentinel)
+- [Connecting](#connecting): [flags](#usage), [profiles](#profiles), [environments](#environments), [read-only mode](#read-only-mode), [TLS](#tls), [databases](#databases), [Cluster](#cluster), [Sentinel](#sentinel), [SSH tunnels](#ssh-tunnels)
 - [Working with keys](#working-with-keys): [sorting, type filter and tree view](#sorting-type-filter-and-tree-view), [power edits](#power-edits), [live updates](#live-updates), [RedisJSON](#redisjson), [streams](#streams)
 - [Watching the server](#watching-the-server): [dashboard](#dashboard), [Pub/Sub](#pubsub), [MONITOR](#monitor), [Slowlog](#slowlog)
 - [The interface](#the-interface): [mouse](#mouse), [themes](#themes), [sessions](#sessions), [narrow terminals](#narrow-terminals), [keybindings](#keybindings)
@@ -31,6 +31,8 @@ With no flags, `rrover` connects to `$REDIS_URL` if it is set, else to `localhos
 | `--print-target` | Print where `rrover` would connect, and where each setting came from, then exit. Opens no connection. |
 | `--probe` | Connect, print a short report (PING, server version, role, cluster, RESP3, live updates), then exit. |
 | `--tls-ca`, `--tls-cert`, `--tls-key`, `--insecure` | TLS options. See [TLS](#tls). |
+| `--ssh <[USER@]HOST[:PORT]>` | Reach the server through an SSH tunnel to this host. See [SSH tunnels](#ssh-tunnels). |
+| `--ssh-identity <PATH>` | Identity file for the tunnel (`ssh -i`). |
 | `--no-restore` | Don't restore the last session of this target, and don't save this one. |
 | `-t, --tick-rate <FLOAT>` / `-f, --frame-rate <FLOAT>` | Ticks and frames per second. Default 4. A frame is drawn only when something on screen changed, so an idle key list redraws a few times a minute. |
 
@@ -42,7 +44,8 @@ Each setting is taken from the first place that sets it:
 | DB | `--db` > profile `db` > the URL path > 0 |
 | TLS files | each `--tls-*` flag > profile `tls` |
 | Password | `--token` > profile `password_command` > the URL |
-| Environment | profile `environment` > inferred from the host. When `--url` replaces a profile's `url`, the stricter of the two |
+| SSH tunnel | `--ssh` > profile `ssh` (not used when `--url` replaces the profile's `url`); `--ssh-identity` > `ssh.identity_file` |
+| Environment | profile `environment` > inferred from the host (`unknown` through an SSH tunnel). When `--url` replaces a profile's `url`, the stricter of the two |
 | Read-only | `--read-only` > `--writable` > profile `read_only` > the environment's default |
 
 ```console
@@ -99,6 +102,7 @@ Keep the servers you use in the `profiles` section of your [config](#configurati
 | `read_only` | `true` / `false` overrides the environment's default. |
 | `password_command` | A shell command that prints the password, e.g. `op read op://…` (1Password), `pass show redis/prod`, or `security find-generic-password -s redis-prod -w` (macOS Keychain). |
 | `tls` | `ca`, `cert`, `key` (paths, `~` allowed) and `insecure`, like the `--tls-*` flags. Each flag still wins. |
+| `ssh` | Reach `url` through an SSH tunnel: `host`, and optionally `user`, `port`, `identity_file`, `jump`, `options`. See [SSH tunnels](#ssh-tunnels). |
 
 `password_command` runs with `sh -c` (`cmd /C` on Windows) before the TUI starts. Its output, minus one trailing newline, becomes the password. It is never logged or shown, and `--print-target` doesn't run it. If the command fails, `rrover` prints its stderr and exits with code 3.
 
@@ -115,7 +119,7 @@ Every connection has an environment. It sets how much protection you get:
 
 A profile sets it with `environment`. Without one, a loopback host (`localhost`, `127.0.0.1`, `::1`) or a unix socket is `local`, and any other host is `unknown`. The footer shows the environment as a badge (`LOCAL`, `PROD · RO`, …), and a line in its colour runs along the top of the screen. You can change the colours with `colors.env_local`, `env_staging`, `env_prod` and `env_unknown` in your config. `prod` is red.
 
-> **SSH tunnels:** a tunnel to production on `localhost:6380` looks local, so it is inferred as `local` and starts writable. Use a profile with `"environment": "prod"` for it.
+> **Tunnels you open yourself:** an `ssh -L` you started by hand makes production look like `localhost:6380`, so it is inferred as `local` and starts writable. Use a profile with `"environment": "prod"` for it, or let rrover open the tunnel ([SSH tunnels](#ssh-tunnels)): a server behind a tunnel rrover opens is inferred as `unknown`.
 
 **Write preview.** Before a write is sent, a popup shows the exact Redis commands, quoted the way `redis-cli` prints them, e.g. `HSET "user:1" "name" "Ada"`. Writes that take several commands show all of them, e.g. `SREM` + `SADD` to replace a set member. Long values are cut, e.g. `"…"…(2.1 KiB more)`. Press `y` to run it, or `n` / `Esc` to cancel. The `safety.preview` setting picks which writes are previewed: `"writes"` (the default, every write), `"destructive"` (deletes only) or `"off"`. With `"off"`, deleting a key or an item still asks "Delete …?". On `prod`, every write is previewed whatever the setting.
 
@@ -217,6 +221,51 @@ The path is the master's name and an optional DB, and the port defaults to 26379
 ```
 
 The footer reads `sentinel mymaster → host:port`. On a failover every connection moves to the new master, a toast names it, and the key list reloads. TLS is not supported on Sentinel targets yet.
+
+### SSH tunnels
+
+For a server you can only reach from another host (a bastion or jump box), rrover can open the SSH tunnel itself. It does so only when you ask, with `--ssh` or a profile's `ssh` block:
+
+```bash
+rrover --ssh deploy@bastion.example.com --url redis://10.0.3.7:6379
+```
+
+```json5
+{
+  profiles: {
+    "prod-cache": {
+      url: "redis://10.0.3.7:6379", // the address as seen from the SSH host
+      environment: "prod",
+      ssh: {
+        host: "bastion",                    // a host, or a Host alias from ~/.ssh/config
+        user: "deploy",                     // optional
+        port: 22,                           // optional
+        identity_file: "~/.ssh/id_ed25519", // optional, ssh -i
+        jump: "gw.example.com",             // optional, ssh -J
+        options: ["ServerAliveInterval=30"], // optional, each one ssh -o
+      },
+    },
+  },
+}
+```
+
+The URL is the address of the Redis server **as seen from the SSH host**: `redis://127.0.0.1:6379` there means a Redis running on the bastion itself.
+
+How it works:
+
+- rrover runs your system `ssh` (`ssh -N -L …`), so `~/.ssh/config`, your agent, `ProxyJump` and `known_hosts` all apply as they do for `ssh` itself. Host keys are checked the usual way; rrover never turns that off. It adds no SSH library of its own, and `ssh` must be on your `PATH`.
+- The tunnel opens before the TUI starts, so `ssh` can ask for a passphrase or password in the terminal.
+- On Linux and macOS the tunnel's local end is a unix socket in a private (`0700`) directory, so no TCP port is opened on your machine. With `rediss://`, and on Windows, it is a free port on `127.0.0.1`.
+- If `ssh` exits during a session (network drop, bastion restart), rrover starts it again on the same local end, with backoff, and says so in a toast. Restarts never prompt (`BatchMode=yes`), so a key that needs a passphrase must be in your agent for them to work. A command that was running when the tunnel dropped fails once.
+- `ssh` stops when rrover exits.
+
+The footer reads `ssh bastion → redis://10.0.3.7:6379`, and `--print-target` shows an `ssh` row. A server behind a tunnel rrover opens is inferred as `unknown` (read-only) unless the profile sets `environment`.
+
+Limits:
+
+- One server per tunnel: an SSH target can't be a Cluster or a Sentinel target, or a unix-socket URL, and says so at start (exit code 3).
+- `rediss://` through a tunnel needs `insecure` (`--insecure` or `tls.insecure`): the client talks to the tunnel's local end, so the certificate's host name can't match.
+- `--url` replaces a profile's server, and with it the profile's `ssh`: add `--ssh` to tunnel to the new server.
 
 ## Working with keys
 
