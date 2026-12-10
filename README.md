@@ -29,7 +29,7 @@ rrover
 
 **It replaces several tools.** The key browser, a metrics dashboard, Pub/Sub with a live log and publishing, a `MONITOR` tail with sampling under load, and the Slowlog. Each is one or two keys away.
 
-**It works with the Redis you already run.** Redis 5 to 8, Valkey, KeyDB, Dragonfly and Redis Stack. Cluster, Sentinel, TLS and mutual TLS, with setup notes for ElastiCache, Upstash, Azure, Redis Cloud and Memorystore. It is a single binary, and it still works in a narrow SSH window.
+**It works with the Redis you already run.** Redis 5 to 8, Valkey, KeyDB, Dragonfly and Redis Stack. Cluster, Sentinel, TLS and mutual TLS, SSH tunnels through a bastion, with setup notes for ElastiCache, Upstash, Azure, Redis Cloud and Memorystore. It is a single binary, and it still works in a narrow SSH window.
 
 **You can make it yours.** Rebind any key, pick a theme or write your own, and keep your servers in named profiles, with passwords read from 1Password, `pass` or the Keychain. When you come back to a server, rrover restores the filter, sort, open key and subscriptions you left.
 

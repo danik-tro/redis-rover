@@ -9,8 +9,23 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
-- SSH tunnels: a profile's `ssh` block or `--ssh` opens a tunnel through the
-  system `ssh` before connecting (single-node targets).
+- SSH tunnels: `--ssh [user@]host[:port]` (with `--ssh-identity`) or a profile's
+  `ssh` block (`host`, `user`, `port`, `identity_file`, `jump`, `options`) reach a
+  server through a bastion. rrover runs the system `ssh`, so `~/.ssh/config`, the
+  agent, jump hosts and `known_hosts` apply. The tunnel opens only when asked for,
+  before the TUI starts (so `ssh` can prompt), and its local end is a private unix
+  socket (a `127.0.0.1` port for `rediss://` and on Windows).
+- A lost tunnel restarts on its own, with backoff and a toast. `ssh` stops when rrover
+  exits.
+- The footer reads `ssh bastion → redis://host:port`; `--print-target` has an `ssh`
+  row.
+
+### Changed
+
+- A server behind an SSH tunnel that rrover opens is inferred as `unknown`
+  (read-only), since its loopback address is the bastion's.
+- An SSH target can't be a Cluster, a Sentinel or a unix-socket target, and
+  `rediss://` through a tunnel needs `insecure`; both are config errors (exit 3).
 
 ## [0.1.1] - 2026-12-10
 
