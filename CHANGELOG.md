@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - Unreleased
+
+### Changed
+
+- Dependencies: `redis` 1.6.0 → 1.8.4, `clap` 4.6.6 → 4.6.10.
+- CI: `dtolnay/rust-toolchain`, `taiki-e/install-action` (2.90.19) and
+  `actions/download-artifact` (8.0.2) bumped to their latest pinned SHAs.
+
+### Fixed
+
+- The Homebrew formula no longer carries a version of its own.
+
 ## [0.1.0] - 2026-11-26
 
 First public release. Requires Rust 1.97 or newer.
@@ -282,4 +294,5 @@ First public release. Requires Rust 1.97 or newer.
 - A release runs only if its tag matches `Cargo.toml` and the compatibility suite passes.
   It stays a draft until every archive is uploaded and the crate is published.
 
+[0.1.1]: https://github.com/danik-tro/redis-rover/releases/tag/v0.1.1
 [0.1.0]: https://github.com/danik-tro/redis-rover/releases/tag/v0.1.0

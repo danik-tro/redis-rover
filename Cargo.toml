@@ -1,6 +1,6 @@
 [package]
 name = "redis-rover"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 authors = ["Daniil Trotsenko <daniil.trotsenko.dev@gmail.com>"]
 readme = "README.md"
