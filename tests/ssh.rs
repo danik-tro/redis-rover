@@ -108,6 +108,61 @@ fn a_profile_reaches_redis_through_the_tunnel_and_cleans_up() {
     assert!(!out.status.success(), "{}", stdout(&out));
 }
 
+/// `kill`, a process manager, or a closed tmux pane signals rrover alone:
+/// `ssh` must not outlive it.
+#[test]
+#[ignore = "needs Docker and OpenSSH"]
+fn a_stop_signal_stops_ssh_too() {
+    let fixture = SshFixture::start();
+    let dir =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("ssh-signal-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a config dir");
+    // Busy after the tunnel is up: the password command runs then.
+    let config = profile(&fixture, r#"password_command: "sleep 60; echo x""#);
+    std::fs::write(dir.join("config.json5"), config).expect("write config");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rrover"))
+        .args(["t", "--probe"])
+        .env("REDIS_ROVER_CONFIG", &dir)
+        .env("REDIS_ROVER_DATA", &dir)
+        .env_remove("REDIS_URL")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("rrover runs");
+    let pid = child.id();
+
+    let started = Instant::now();
+    while leftovers(pid).1.is_empty() {
+        assert!(started.elapsed() < FAIL_WITHIN, "the tunnel never came up");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Let `ssh` log in and the forward come up.
+    std::thread::sleep(Duration::from_secs(1));
+    let killed = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .expect("kill runs");
+    assert!(killed.success());
+
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            break status;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "rrover ignored SIGTERM"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(!status.success());
+    std::thread::sleep(Duration::from_millis(300));
+    let (_, processes) = leftovers(pid);
+    assert!(processes.is_empty(), "ssh left running: {processes}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 #[ignore = "needs Docker and OpenSSH"]
 fn print_target_shows_the_tunnel_without_running_ssh() {

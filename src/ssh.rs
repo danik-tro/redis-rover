@@ -164,8 +164,9 @@ pub enum LocalEnd {
     /// A socket in a private directory: no TCP port is opened at all.
     #[cfg(unix)]
     Unix(PathBuf),
-    /// A port on `127.0.0.1` (TLS, which redis-rs can't run over a unix
-    /// socket, and Windows).
+    /// A port on `127.0.0.1`. For TLS (redis-rs can't run it over a unix
+    /// socket) rrover holds the port itself and relays it to the socket;
+    /// on Windows `ssh` binds it.
     Tcp(u16),
 }
 
@@ -403,12 +404,15 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// A running `ssh -N -L`, restarted if it exits. Dropping it stops `ssh`
 /// and removes the socket.
 pub struct Tunnel {
+    /// Where the client connects.
     local: LocalEnd,
     listener: Listener,
     cancel: CancellationToken,
     supervisor: Option<JoinHandle<()>>,
+    /// Relays [`Tunnel::local`]'s port to `ssh`'s socket (TLS on Unix).
+    bridge: Option<JoinHandle<()>>,
     #[cfg(unix)]
-    _dir: Option<PrivateDir>,
+    _dir: PrivateDir,
 }
 
 impl Tunnel {
@@ -420,37 +424,55 @@ impl Tunnel {
     /// `ssh` isn't installed, exits (host key, auth, forward refused; the
     /// error quotes its stderr), or isn't ready within [`READY_TIMEOUT`].
     pub async fn open(ssh: &SshTarget, host: &str, port: u16, tls: bool) -> Result<Self> {
+        let cancel = CancellationToken::new();
+        // `forward`: where `ssh` listens; `local`: where the client connects.
         #[cfg(unix)]
-        let (local, dir) = if tls {
-            (LocalEnd::Tcp(free_port()?), None)
-        } else {
+        let (forward, local, bridge, dir) = {
             let dir = PrivateDir::create()
                 .map_err(|e| eyre!("can't create a directory for the ssh tunnel: {e}"))?;
-            (LocalEnd::Unix(dir.0.join(SOCKET)), Some(dir))
+            let socket = dir.0.join(SOCKET);
+            if tls {
+                // A port held from now until the tunnel closes: no other
+                // process can take it while `ssh` logs in or restarts.
+                let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                    .await
+                    .map_err(|e| eyre!("can't open a local port for the ssh tunnel: {e}"))?;
+                let local = LocalEnd::Tcp(listener.local_addr()?.port());
+                let bridge = tokio::spawn(bridge(listener, socket.clone(), cancel.clone()));
+                (LocalEnd::Unix(socket), local, Some(bridge), dir)
+            } else {
+                (
+                    LocalEnd::Unix(socket.clone()),
+                    LocalEnd::Unix(socket),
+                    None,
+                    dir,
+                )
+            }
         };
         #[cfg(not(unix))]
-        let local = {
+        let (forward, local, bridge) = {
             let _ = tls;
-            LocalEnd::Tcp(free_port()?)
+            let local = LocalEnd::Tcp(free_port()?);
+            (local.clone(), local, None)
         };
-        let args = ssh_args(ssh, &local, host, port);
+        let args = ssh_args(ssh, &forward, host, port);
         log::info!("Opening an ssh tunnel through {ssh} to {host}:{port}");
         let mut first = Proc::spawn(&args)?;
-        first
-            .wait_ready(&local, READY_TIMEOUT)
-            .await
-            .map_err(|e| eyre!("ssh tunnel through {} failed: {e}", ssh.host))?;
+        let ready = first.wait_ready(&forward, READY_TIMEOUT).await;
+        if let Err(e) = ready {
+            cancel.cancel();
+            return Err(eyre!("ssh tunnel through {} failed: {e}", ssh.host));
+        }
         log::info!("ssh tunnel through {ssh} is up");
 
         // A restart runs under the TUI: it must never prompt.
         let mut restart_args = args;
         restart_args.splice(3..3, ["-o".into(), "BatchMode=yes".into()]);
         let listener: Listener = Arc::new(Mutex::new(None));
-        let cancel = CancellationToken::new();
         let supervisor = tokio::spawn(supervise(
             first,
             restart_args,
-            local.clone(),
+            forward,
             listener.clone(),
             cancel.clone(),
         ));
@@ -459,6 +481,7 @@ impl Tunnel {
             listener,
             cancel,
             supervisor: Some(supervisor),
+            bridge,
             #[cfg(unix)]
             _dir: dir,
         })
@@ -481,6 +504,9 @@ impl Tunnel {
         if let Some(supervisor) = self.supervisor.take() {
             let _ = supervisor.await;
         }
+        if let Some(bridge) = self.bridge.take() {
+            let _ = bridge.await;
+        }
     }
 }
 
@@ -492,6 +518,42 @@ impl Drop for Tunnel {
         if let Some(supervisor) = self.supervisor.take() {
             supervisor.abort();
         }
+        if let Some(bridge) = self.bridge.take() {
+            bridge.abort();
+        }
+    }
+}
+
+/// Relay each connection to `listener` to `ssh`'s `socket`, until `cancel`.
+/// While `ssh` restarts, a connection is closed at once, as a refused one
+/// would be.
+#[cfg(unix)]
+async fn bridge(listener: tokio::net::TcpListener, socket: PathBuf, cancel: CancellationToken) {
+    loop {
+        let accepted = tokio::select! {
+            () = cancel.cancelled() => return,
+            accepted = listener.accept() => accepted,
+        };
+        let mut tcp = match accepted {
+            Ok((tcp, _)) => tcp,
+            Err(e) => {
+                log::debug!("ssh tunnel: accept failed: {e}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let socket = socket.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            let Ok(mut unix) = tokio::net::UnixStream::connect(&socket).await else {
+                return;
+            };
+            let _ = tcp.set_nodelay(true);
+            tokio::select! {
+                () = cancel.cancelled() => {}
+                _ = tokio::io::copy_bidirectional(&mut tcp, &mut unix) => {}
+            }
+        });
     }
 }
 
@@ -583,20 +645,22 @@ struct Proc {
 
 impl Proc {
     fn spawn(args: &[OsString]) -> Result<Self> {
-        let mut child = Command::new("ssh")
+        let mut command = Command::new("ssh");
+        command
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    eyre!("`ssh` was not found: install OpenSSH or put `ssh` on PATH")
-                } else {
-                    eyre!("can't start `ssh`: {e}")
-                }
-            })?;
+            .kill_on_drop(true);
+        #[cfg(target_os = "linux")]
+        stop_with_parent(&mut command);
+        let mut child = command.spawn().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                eyre!("`ssh` was not found: install OpenSSH or put `ssh` on PATH")
+            } else {
+                eyre!("can't start `ssh`: {e}")
+            }
+        })?;
         let pid = child.id();
         if let Some(pid) = pid {
             CHILDREN.lock().push(pid);
@@ -649,6 +713,68 @@ impl Drop for Proc {
     }
 }
 
+/// Have the kernel stop `ssh` when rrover dies, even by `SIGKILL`, which
+/// runs no destructor. Linux ties this to the spawning *thread*: tunnels
+/// are spawned on the main thread or a runtime worker, which live as long
+/// as rrover does.
+#[cfg(target_os = "linux")]
+fn stop_with_parent(command: &mut Command) {
+    // SAFETY: `getpid` has no preconditions.
+    let parent = unsafe { libc::getpid() };
+    // SAFETY: between fork and exec the closure calls only the
+    // async-signal-safe `prctl`, `getppid` and `_exit`.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // rrover died before `prctl`: no signal would come.
+            if libc::getppid() != parent {
+                libc::_exit(1);
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Until rrover exits, on `SIGTERM`, `SIGHUP` or `SIGINT`: the first one
+/// calls `quit`, which returns whether it started a clean quit (one that
+/// stops `ssh`); otherwise, and on a second signal, `ssh` is stopped and
+/// rrover exits at once. Without this these signals would end rrover with
+/// no destructor run, leaving `ssh` and its session to the SSH host behind.
+///
+/// # Errors
+///
+/// A signal handler can't be installed.
+#[cfg(unix)]
+pub fn stop_on_signals(
+    quit: impl Fn() -> bool + Send + 'static,
+) -> std::io::Result<JoinHandle<()>> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate())?;
+    let mut hup = signal(SignalKind::hangup())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    Ok(tokio::spawn(async move {
+        let mut seen = false;
+        loop {
+            let number = tokio::select! {
+                Some(()) = term.recv() => libc::SIGTERM,
+                Some(()) = hup.recv() => libc::SIGHUP,
+                Some(()) = int.recv() => libc::SIGINT,
+                else => return,
+            };
+            log::info!("Got signal {number}; stopping the ssh tunnel");
+            if !seen && quit() {
+                seen = true;
+                continue;
+            }
+            kill_all();
+            let _ = crate::tui::restore();
+            std::process::exit(128 + number);
+        }
+    }))
+}
+
 /// Whether the forward accepts connections yet. `ssh` creates the socket or
 /// opens the port only once it is logged in and the forward is set up.
 async fn is_listening(local: &LocalEnd) -> bool {
@@ -663,6 +789,7 @@ async fn is_listening(local: &LocalEnd) -> bool {
 
 /// A port on `127.0.0.1` that is free now. `ssh` binds it a moment later;
 /// if someone takes it meanwhile, `ExitOnForwardFailure` makes that an error.
+#[cfg(not(unix))]
 fn free_port() -> Result<u16> {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
         .map_err(|e| eyre!("can't find a free local port for the ssh tunnel: {e}"))?;
@@ -833,6 +960,51 @@ mod tests {
         assert!(!gone.exists());
         assert!(ours.exists() && other.exists());
         std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    /// The TLS end is a port rrover holds the whole time: it relays to
+    /// `ssh`'s socket when that is up, and closes a connection while not.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_tls_bridge_relays_its_held_port_to_the_socket() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = super::PrivateDir::create().unwrap();
+        let socket = dir.0.join("redis.sock");
+        let port_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = port_listener.local_addr().unwrap().port();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let bridge = tokio::spawn(super::bridge(port_listener, socket.clone(), cancel.clone()));
+
+        // No `ssh` yet: the connection is accepted, then closed.
+        let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 4];
+        assert_eq!(tcp.read(&mut buf).await.unwrap(), 0);
+
+        // `ssh` up (an echo server stands in for it).
+        let unix = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            let (mut conn, _) = unix.accept().await.unwrap();
+            let mut buf = [0u8; 4];
+            conn.read_exact(&mut buf).await.unwrap();
+            conn.write_all(&buf).await.unwrap();
+        });
+        let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        tcp.write_all(b"PING").await.unwrap();
+        tcp.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"PING");
+
+        cancel.cancel();
+        bridge.await.unwrap();
+        // The port is released only now.
+        assert!(tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err());
     }
 
     #[cfg(unix)]

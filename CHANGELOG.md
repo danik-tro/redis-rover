@@ -14,9 +14,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   server through a bastion. rrover runs the system `ssh`, so `~/.ssh/config`, the
   agent, jump hosts and `known_hosts` apply. The tunnel opens only when asked for,
   before the TUI starts (so `ssh` can prompt), and its local end is a private unix
-  socket (a `127.0.0.1` port for `rediss://` and on Windows).
+  socket (for `rediss://`, a `127.0.0.1` port that rrover holds and relays to it;
+  on Windows, a `127.0.0.1` port).
 - A lost tunnel restarts on its own, with backoff and a toast. `ssh` stops when rrover
-  exits.
+  exits, also on `SIGTERM`, `SIGHUP` or `SIGINT` (a clean quit), and on Linux even
+  on `SIGKILL`.
 - The footer reads `ssh bastion → redis://host:port`; `--print-target` has an `ssh`
   row.
 
